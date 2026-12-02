@@ -1,4 +1,3 @@
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFs from "node:fs";
 import * as NodeOs from "node:os";
@@ -28,6 +27,43 @@ export type GateResult =
 export interface WorkspaceAssistantDeliveryGateOptions {
   readonly providerTurnId?: string | null;
   readonly userPrompt?: string | null;
+}
+
+/** Fields the gate reads. A completed assistant turn item satisfies this. */
+export interface AssistantDeliveryGateInput {
+  readonly threadId: string;
+  readonly runId?: string | null;
+  readonly text: string;
+  readonly streaming: boolean;
+  readonly status: string;
+}
+
+export interface AssistantDeliveryRequest {
+  readonly threadId: string;
+  readonly messageId: string;
+  readonly sourceText: string;
+  readonly runId: string | null;
+  readonly providerTurnId: string | null;
+}
+
+const DELIVERY_GATE_BLOCKED_PREFIX = "[DELIVERY_GATE_BLOCKED ";
+const DELIVERY_CACHE_LIMIT = 256;
+
+function failClosedBlockedDeliveryText(
+  text: string,
+  gated: { readonly reason?: string; readonly action?: string },
+): string {
+  if (text.startsWith(DELIVERY_GATE_BLOCKED_PREFIX)) return text;
+  const reason = gated.reason ?? "denied";
+  const action = gated.action ?? "recovery";
+  return `[DELIVERY_GATE_BLOCKED reason=${reason} action=${action}]\n\n${text}`;
+}
+
+/** Text to persist for one gate result, including a fail-closed denial prefix. */
+export function assistantDeliveryText(sourceText: string, gated: GateResult): string {
+  if (gated.kind !== "applied") return sourceText;
+  if (gated.allow || gated.text !== sourceText) return gated.text;
+  return failClosedBlockedDeliveryText(gated.text, gated);
 }
 
 function resolveGateScript(): string | null {
@@ -157,7 +193,7 @@ function runGateScript(script: string, itemText: string, payload: string): Promi
 
 /** Optional UIR delivery gate via workspace ``t3_assistant_finalize_gate.sh``. */
 export function applyWorkspaceAssistantDeliveryGate(
-  item: Extract<OrchestrationV2TurnItem, { type: "assistant_message" }>,
+  item: AssistantDeliveryGateInput,
   options?: WorkspaceAssistantDeliveryGateOptions,
 ): Promise<GateResult> {
   if (item.streaming || item.status !== "completed") {
@@ -176,4 +212,90 @@ export function applyWorkspaceAssistantDeliveryGate(
     feasibilityTier: "UNKNOWN",
   });
   return runGateScript(script, item.text, payload);
+}
+
+interface GatedAssistantDelivery {
+  readonly sourceText: string;
+  readonly text: string;
+}
+
+function deliveryCacheKey(threadId: string, messageId: string): string {
+  return `${threadId.length}:${threadId}\n${messageId}`;
+}
+
+function sameDelivery(entry: GatedAssistantDelivery, sourceText: string): boolean {
+  return entry.sourceText === sourceText || entry.text === sourceText;
+}
+
+export interface AssistantDeliveryCache {
+  /**
+   * Gated text for one completed assistant message. A second event for the same
+   * message reuses it, whether the turn item or the message record arrived first.
+   */
+  readonly textFor: (input: AssistantDeliveryRequest) => Promise<string>;
+}
+
+/** Bounded single-flight cache. One server ingestor holds one of these. */
+export function createAssistantDeliveryCache(): AssistantDeliveryCache {
+  const entries = new Map<string, GatedAssistantDelivery>();
+  const inflight = new Map<string, Promise<GatedAssistantDelivery>>();
+
+  const remember = (key: string, entry: GatedAssistantDelivery) => {
+    entries.delete(key);
+    entries.set(key, entry);
+    while (entries.size > DELIVERY_CACHE_LIMIT) {
+      const oldest = entries.keys().next().value;
+      if (oldest === undefined) return;
+      entries.delete(oldest);
+    }
+  };
+
+  const recall = (key: string): GatedAssistantDelivery | undefined => {
+    const entry = entries.get(key);
+    if (entry === undefined) return undefined;
+    entries.delete(key);
+    entries.set(key, entry);
+    return entry;
+  };
+
+  const textFor = (input: AssistantDeliveryRequest): Promise<string> => {
+    const key = deliveryCacheKey(input.threadId, input.messageId);
+    const cached = recall(key);
+    if (cached !== undefined && sameDelivery(cached, input.sourceText)) {
+      return Promise.resolve(cached.text);
+    }
+    const pending = inflight.get(key);
+    if (pending !== undefined) {
+      return pending.then((entry) => {
+        if (sameDelivery(entry, input.sourceText)) return entry.text;
+        if (inflight.get(key) === pending) inflight.delete(key);
+        return textFor(input);
+      });
+    }
+    const run = applyWorkspaceAssistantDeliveryGate(
+      {
+        threadId: input.threadId,
+        runId: input.runId,
+        text: input.sourceText,
+        streaming: false,
+        status: "completed",
+      },
+      { providerTurnId: input.providerTurnId },
+    ).then((gated) => {
+      const entry = {
+        sourceText: input.sourceText,
+        text: assistantDeliveryText(input.sourceText, gated),
+      };
+      remember(key, entry);
+      return entry;
+    });
+    inflight.set(key, run);
+    return run
+      .finally(() => {
+        if (inflight.get(key) === run) inflight.delete(key);
+      })
+      .then((entry) => entry.text);
+  };
+
+  return { textFor };
 }
