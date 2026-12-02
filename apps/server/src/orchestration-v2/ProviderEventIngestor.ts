@@ -17,6 +17,8 @@ import {
   RunId,
   type RuntimeRequestId,
   ThreadId,
+  type MessageId,
+  type OrchestrationV2ConversationMessage,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -35,6 +37,7 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
 import * as EventSink from "./EventSink.ts";
+import { createAssistantDeliveryCache } from "./WorkspaceAssistantDeliveryGate.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -260,6 +263,9 @@ export const layer: Layer.Layer<
     const usageLimitResets = yield* UsageLimitResetFallback;
     const scope = yield* Effect.scope;
     const completedTurnAnalytics = new Set<string>();
+    // Pi emits the turn item before message.updated. Claude, Codex, Cursor, ACP,
+    // Muse, and OpenCode emit the message first. Both must persist one gated text.
+    const assistantDeliveries = createAssistantDeliveryCache();
 
     const makeDomainEvent =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -464,6 +470,53 @@ export const layer: Layer.Layer<
       return events;
     });
 
+    const gatedAssistantText = (input: {
+      readonly threadId: string;
+      readonly messageId: string;
+      readonly sourceText: string;
+      readonly runId: string | null;
+      readonly providerTurnId: string | null;
+    }) => Effect.promise(() => assistantDeliveries.textFor(input));
+
+    const gatedAssistantMessage = (message: OrchestrationV2ConversationMessage) =>
+      Effect.map(
+        gatedAssistantText({
+          threadId: message.threadId,
+          messageId: message.id,
+          sourceText: message.text,
+          runId: message.runId,
+          providerTurnId: null,
+        }),
+        (text): OrchestrationV2ConversationMessage =>
+          text === message.text ? message : { ...message, text },
+      );
+
+    // A completed turn item can arrive after its message row was stored with the
+    // original text. Rewrite that row in the same write as the gated turn item.
+    const rewrittenStoredAssistantMessage = (
+      input: ProviderEventIngestInput,
+      threadId: ThreadId,
+      messageId: MessageId,
+      text: string,
+    ) =>
+      Effect.gen(function* () {
+        const stored = yield* projections.getMessagesById(threadId, [messageId]);
+        const existing = stored.get(messageId);
+        if (existing === undefined || existing.role !== "assistant" || existing.text === text) {
+          return [];
+        }
+        const updatedAt = yield* DateTime.now;
+        return [
+          yield* makeDomainEvent(input, {
+            type: "message.updated",
+            threadId: existing.threadId,
+            payload: { ...existing, text, streaming: false, updatedAt },
+            runId: existing.runId,
+            nodeId: existing.nodeId,
+          }),
+        ];
+      });
+
     const normalize: ProviderEventIngestorV2Shape["normalize"] =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(
@@ -595,28 +648,60 @@ export const layer: Layer.Layer<
                   nodeId: input.event.subagent.id,
                 }),
               ];
-            case "message.updated":
+            case "message.updated": {
+              const original = input.event.message;
+              const message =
+                original.role !== "assistant" || original.streaming
+                  ? original
+                  : yield* gatedAssistantMessage(original);
               return [
                 yield* makeDomainEvent(input, {
                   type: "message.updated",
-                  threadId: input.event.message.threadId,
-                  payload: input.event.message,
-                  runId: input.event.message.runId,
-                  nodeId: input.event.message.nodeId,
+                  threadId: message.threadId,
+                  payload: message,
+                  runId: message.runId,
+                  nodeId: message.nodeId,
                 }),
               ];
-            case "turn_item.updated":
+            }
+            case "turn_item.updated": {
+              let turnItem = input.event.turnItem;
+              let rewrittenMessages: ReadonlyArray<OrchestrationV2DomainEvent> = [];
+              if (
+                turnItem.type === "assistant_message" &&
+                !turnItem.streaming &&
+                turnItem.status === "completed"
+              ) {
+                const text = yield* gatedAssistantText({
+                  threadId: turnItem.threadId,
+                  messageId: turnItem.messageId,
+                  sourceText: turnItem.text,
+                  runId: turnItem.runId,
+                  providerTurnId: turnItem.providerTurnId,
+                });
+                if (text !== turnItem.text) {
+                  turnItem = { ...turnItem, text };
+                  rewrittenMessages = yield* rewrittenStoredAssistantMessage(
+                    input,
+                    turnItem.threadId,
+                    turnItem.messageId,
+                    text,
+                  );
+                }
+              }
               return [
                 yield* makeDomainEvent(input, {
                   type: "turn-item.updated",
-                  threadId: input.event.turnItem.threadId,
+                  threadId: turnItem.threadId,
                   payload: boundFileChangeForStorage(
-                    stripUnservedToolOutputImageBytes(input.event.turnItem),
+                    stripUnservedToolOutputImageBytes(turnItem),
                   ),
-                  runId: input.event.turnItem.runId,
-                  nodeId: input.event.turnItem.nodeId,
+                  runId: turnItem.runId,
+                  nodeId: turnItem.nodeId,
                 }),
+                ...rewrittenMessages,
               ];
+            }
             case "runtime_request.updated":
               return [
                 yield* makeDomainEvent(input, {
