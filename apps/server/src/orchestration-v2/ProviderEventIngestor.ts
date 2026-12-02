@@ -238,6 +238,18 @@ function compactUndefined<T extends Record<string, unknown>>(record: T): T {
 
 const decodeDomainEvent = Schema.decodeUnknownEffect(OrchestrationV2DomainEvent);
 
+const DELIVERY_GATE_BLOCKED_PREFIX = "[DELIVERY_GATE_BLOCKED ";
+
+function failClosedBlockedDeliveryText(
+  text: string,
+  gated: { readonly reason?: string; readonly action?: string },
+): string {
+  if (text.startsWith(DELIVERY_GATE_BLOCKED_PREFIX)) return text;
+  const reason = gated.reason ?? "denied";
+  const action = gated.action ?? "recovery";
+  return `[DELIVERY_GATE_BLOCKED reason=${reason} action=${action}]\n\n${text}`;
+}
+
 export const layer: Layer.Layer<
   ProviderEventIngestorV2,
   never,
@@ -609,9 +621,17 @@ export const layer: Layer.Layer<
             case "turn_item.updated": {
               let turnItem = input.event.turnItem;
               if (turnItem.type === "assistant_message") {
-                const gated = applyWorkspaceAssistantDeliveryGate(turnItem);
+                const providerTurnId = turnItem.providerTurnId;
+                const gated = yield* Effect.promise(() =>
+                  applyWorkspaceAssistantDeliveryGate(turnItem, { providerTurnId }),
+                );
                 if (gated.kind === "applied") {
-                  turnItem = { ...turnItem, text: gated.text };
+                  const text = gated.allow
+                    ? gated.text
+                    : gated.text !== turnItem.text
+                      ? gated.text
+                      : failClosedBlockedDeliveryText(gated.text, gated);
+                  turnItem = { ...turnItem, text };
                 }
               }
               return [
