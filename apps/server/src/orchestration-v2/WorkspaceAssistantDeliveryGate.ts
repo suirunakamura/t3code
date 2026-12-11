@@ -281,7 +281,10 @@ export function createAssistantDeliveryCache(): AssistantDeliveryCache {
         streaming: false,
         status: "completed",
       },
-      { providerTurnId: input.providerTurnId, userPrompt: input.userPrompt },
+      {
+        providerTurnId: input.providerTurnId,
+        ...(input.userPrompt === undefined ? {} : { userPrompt: input.userPrompt }),
+      },
     ).then((gated) => {
       const entry = {
         sourceText: input.sourceText,

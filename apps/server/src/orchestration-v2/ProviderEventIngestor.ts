@@ -470,25 +470,31 @@ export const layer: Layer.Layer<
       return events;
     });
 
-    const latestUserPrompt = (threadId: ThreadId) =>
-      projections
-        .getThreadRecords(threadId, ["messages"], {
-          messageRoles: ["user"],
-          recentMessageLimit: 1,
-        })
-        .pipe(
-          Effect.map((projection) => projection.messages.at(-1)?.text ?? null),
-          Effect.orElseSucceed(() => null),
-        );
+    const userPromptForRun = (threadId: ThreadId, runId: RunId | null) => {
+      if (runId === null) {
+        return Effect.succeed<string | null>(null);
+      }
+      return projections.getRunMessage(threadId, runId).pipe(
+        Effect.map((message) => message?.text ?? null),
+        Effect.tapError((error) =>
+          Effect.logWarning("Failed to read run user prompt for delivery gate", {
+            threadId,
+            runId,
+            error,
+          }),
+        ),
+        Effect.orElseSucceed(() => null),
+      );
+    };
 
     const gatedAssistantText = (input: {
       readonly threadId: ThreadId;
       readonly messageId: string;
       readonly sourceText: string;
-      readonly runId: string | null;
+      readonly runId: RunId | null;
       readonly providerTurnId: string | null;
     }) =>
-      Effect.flatMap(latestUserPrompt(input.threadId), (userPrompt) =>
+      Effect.flatMap(userPromptForRun(input.threadId, input.runId), (userPrompt) =>
         Effect.promise(() => assistantDeliveries.textFor({ ...input, userPrompt })),
       );
 
