@@ -470,13 +470,27 @@ export const layer: Layer.Layer<
       return events;
     });
 
+    const latestUserPrompt = (threadId: ThreadId) =>
+      projections
+        .getThreadRecords(threadId, ["messages"], {
+          messageRoles: ["user"],
+          recentMessageLimit: 1,
+        })
+        .pipe(
+          Effect.map((projection) => projection.messages.at(-1)?.text ?? null),
+          Effect.orElseSucceed(() => null),
+        );
+
     const gatedAssistantText = (input: {
-      readonly threadId: string;
+      readonly threadId: ThreadId;
       readonly messageId: string;
       readonly sourceText: string;
       readonly runId: string | null;
       readonly providerTurnId: string | null;
-    }) => Effect.promise(() => assistantDeliveries.textFor(input));
+    }) =>
+      Effect.flatMap(latestUserPrompt(input.threadId), (userPrompt) =>
+        Effect.promise(() => assistantDeliveries.textFor({ ...input, userPrompt })),
+      );
 
     const gatedAssistantMessage = (message: OrchestrationV2ConversationMessage) =>
       Effect.map(

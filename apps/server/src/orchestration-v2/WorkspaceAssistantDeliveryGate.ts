@@ -44,6 +44,7 @@ export interface AssistantDeliveryRequest {
   readonly sourceText: string;
   readonly runId: string | null;
   readonly providerTurnId: string | null;
+  readonly userPrompt?: string | null;
 }
 
 const DELIVERY_GATE_BLOCKED_PREFIX = "[DELIVERY_GATE_BLOCKED ";
@@ -62,7 +63,7 @@ function failClosedBlockedDeliveryText(
 /** Text to persist for one gate result, including a fail-closed denial prefix. */
 export function assistantDeliveryText(sourceText: string, gated: GateResult): string {
   if (gated.kind !== "applied") return sourceText;
-  if (gated.allow || gated.text !== sourceText) return gated.text;
+  if (gated.allow) return gated.text;
   return failClosedBlockedDeliveryText(gated.text, gated);
 }
 
@@ -280,7 +281,7 @@ export function createAssistantDeliveryCache(): AssistantDeliveryCache {
         streaming: false,
         status: "completed",
       },
-      { providerTurnId: input.providerTurnId },
+      { providerTurnId: input.providerTurnId, userPrompt: input.userPrompt },
     ).then((gated) => {
       const entry = {
         sourceText: input.sourceText,
