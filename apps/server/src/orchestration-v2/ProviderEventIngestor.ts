@@ -470,13 +470,33 @@ export const layer: Layer.Layer<
       return events;
     });
 
+    const userPromptForRun = (threadId: ThreadId, runId: RunId | null) => {
+      if (runId === null) {
+        return Effect.succeed<string | null>(null);
+      }
+      return projections.getRunMessage(threadId, runId).pipe(
+        Effect.map((message) => message?.text ?? null),
+        Effect.tapError((error) =>
+          Effect.logWarning("Failed to read run user prompt for delivery gate", {
+            threadId,
+            runId,
+            error,
+          }),
+        ),
+        Effect.orElseSucceed(() => null),
+      );
+    };
+
     const gatedAssistantText = (input: {
-      readonly threadId: string;
+      readonly threadId: ThreadId;
       readonly messageId: string;
       readonly sourceText: string;
-      readonly runId: string | null;
+      readonly runId: RunId | null;
       readonly providerTurnId: string | null;
-    }) => Effect.promise(() => assistantDeliveries.textFor(input));
+    }) =>
+      Effect.flatMap(userPromptForRun(input.threadId, input.runId), (userPrompt) =>
+        Effect.promise(() => assistantDeliveries.textFor({ ...input, userPrompt })),
+      );
 
     const gatedAssistantMessage = (message: OrchestrationV2ConversationMessage) =>
       Effect.map(
@@ -491,8 +511,8 @@ export const layer: Layer.Layer<
           text === message.text ? message : { ...message, text },
       );
 
-    // A completed turn item can arrive after its message row was stored with the
-    // original text. Rewrite that row in the same write as the gated turn item.
+    // A completed message or turn item can be re-evaluated with a newer user prompt
+    // than the peer record that arrived first; synchronize the stored peer row too.
     const rewrittenStoredAssistantMessage = (
       input: ProviderEventIngestInput,
       threadId: ThreadId,
@@ -515,6 +535,40 @@ export const layer: Layer.Layer<
             nodeId: existing.nodeId,
           }),
         ];
+      });
+
+    const rewrittenStoredAssistantTurnItems = (
+      input: ProviderEventIngestInput,
+      message: OrchestrationV2ConversationMessage,
+    ) =>
+      Effect.gen(function* () {
+        const { turnItems } = yield* projections.getThreadRecords(message.threadId, ["turnItems"], {
+          turnItemMessageIds: [message.id],
+          turnItemTypes: ["assistant_message"],
+          turnItemStatuses: ["completed"],
+        });
+        const updatedAt = yield* DateTime.now;
+        const events: Array<OrchestrationV2DomainEvent> = [];
+        for (const item of turnItems) {
+          if (
+            item.type === "assistant_message" &&
+            item.messageId === message.id &&
+            !item.streaming &&
+            item.status === "completed" &&
+            item.text !== message.text
+          ) {
+            events.push(
+              yield* makeDomainEvent(input, {
+                type: "turn-item.updated",
+                threadId: item.threadId,
+                payload: { ...item, text: message.text, updatedAt },
+                runId: item.runId,
+                nodeId: item.nodeId,
+              }),
+            );
+          }
+        }
+        return events;
       });
 
     const normalize: ProviderEventIngestorV2Shape["normalize"] =
@@ -650,10 +704,14 @@ export const layer: Layer.Layer<
               ];
             case "message.updated": {
               const original = input.event.message;
-              const message =
-                original.role !== "assistant" || original.streaming
-                  ? original
-                  : yield* gatedAssistantMessage(original);
+              const isCompletedAssistant =
+                original.role === "assistant" && !original.streaming;
+              const message = isCompletedAssistant
+                ? yield* gatedAssistantMessage(original)
+                : original;
+              const rewrittenTurnItems = isCompletedAssistant
+                ? yield* rewrittenStoredAssistantTurnItems(input, message)
+                : [];
               return [
                 yield* makeDomainEvent(input, {
                   type: "message.updated",
@@ -662,6 +720,7 @@ export const layer: Layer.Layer<
                   runId: message.runId,
                   nodeId: message.nodeId,
                 }),
+                ...rewrittenTurnItems,
               ];
             }
             case "turn_item.updated": {
@@ -681,13 +740,13 @@ export const layer: Layer.Layer<
                 });
                 if (text !== turnItem.text) {
                   turnItem = { ...turnItem, text };
-                  rewrittenMessages = yield* rewrittenStoredAssistantMessage(
-                    input,
-                    turnItem.threadId,
-                    turnItem.messageId,
-                    text,
-                  );
                 }
+                rewrittenMessages = yield* rewrittenStoredAssistantMessage(
+                  input,
+                  turnItem.threadId,
+                  turnItem.messageId,
+                  text,
+                );
               }
               return [
                 yield* makeDomainEvent(input, {

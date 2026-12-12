@@ -387,6 +387,7 @@ const PROMPT_NARROWING_BLOCKING_FILTERS = [
   "turnItemRunId",
   "turnItemRunIds",
   "turnItemNodeIds",
+  "turnItemMessageIds",
   "turnItemRequestIds",
   "turnItemStatuses",
 ] as const satisfies ReadonlyArray<keyof ProjectionRecordFilter>;
@@ -425,6 +426,7 @@ export interface ProjectionRecordFilter {
   readonly subagentRunIds?: ReadonlyArray<RunId>;
   readonly subagentChildThreadIds?: ReadonlyArray<ThreadId>;
   readonly nodeIds?: ReadonlyArray<NodeId>;
+  readonly turnItemMessageIds?: ReadonlyArray<MessageId>;
   readonly turnItemRequestIds?: ReadonlyArray<RuntimeRequestId>;
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
   readonly turnItemStatuses?: ReadonlyArray<OrchestrationV2TurnItem["status"]>;
@@ -3884,6 +3886,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const turnItemMatch = (threadId: ThreadId, filter: ProjectionRecordFilter | undefined) => sql`
       ${threadColumn(filter?.turnItemNodeIds)} = ${threadId}
+        ${filter?.turnItemMessageIds === undefined ? sql`` : sql`AND type IN ('user_message', 'assistant_message') AND json_valid(payload_json) AND json_extract(payload_json, '$.messageId') IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemMessageIds)}))`}
         ${filter?.turnItemRequestIds === undefined ? sql`` : sql`AND json_extract(payload_json, '$.requestId') IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemRequestIds)}))`}
         ${filter?.turnItemTypes === undefined ? sql`` : sql`AND type IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemTypes)}))`}
         ${filter?.turnItemStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemStatuses)}))`}
@@ -4059,6 +4062,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           promptRuns !== null ||
           (window === undefined &&
             matchesNothing(
+              filter?.turnItemMessageIds,
               filter?.turnItemRequestIds,
               filter?.turnItemTypes,
               filter?.turnItemStatuses,
@@ -4071,6 +4075,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 SELECT payload_json
                 FROM orchestration_v2_projection_turn_items
                 ${
+                  filter?.turnItemMessageIds === undefined &&
                   filter?.turnItemTypes === undefined &&
                   filter?.turnItemStatuses === undefined &&
                   filter?.turnItemRunId === undefined &&
