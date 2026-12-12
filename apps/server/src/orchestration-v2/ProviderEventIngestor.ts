@@ -543,10 +543,9 @@ export const layer: Layer.Layer<
     ) =>
       Effect.gen(function* () {
         const { turnItems } = yield* projections.getThreadRecords(message.threadId, ["turnItems"], {
+          turnItemMessageIds: [message.id],
           turnItemTypes: ["assistant_message"],
           turnItemStatuses: ["completed"],
-          ...(message.runId === null ? {} : { turnItemRunId: message.runId }),
-          ...(message.nodeId === null ? {} : { turnItemNodeIds: [message.nodeId] }),
         });
         const updatedAt = yield* DateTime.now;
         const events: Array<OrchestrationV2DomainEvent> = [];
