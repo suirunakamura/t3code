@@ -218,14 +218,20 @@ export function applyWorkspaceAssistantDeliveryGate(
 interface GatedAssistantDelivery {
   readonly sourceText: string;
   readonly text: string;
+  readonly userPrompt: string | undefined;
 }
 
 function deliveryCacheKey(threadId: string, messageId: string): string {
   return `${threadId.length}:${threadId}\n${messageId}`;
 }
 
-function sameDelivery(entry: GatedAssistantDelivery, sourceText: string): boolean {
-  return entry.sourceText === sourceText || entry.text === sourceText;
+function sameDelivery(
+  entry: GatedAssistantDelivery,
+  sourceText: string,
+  userPrompt: string | undefined,
+): boolean {
+  if (entry.sourceText !== sourceText && entry.text !== sourceText) return false;
+  return entry.userPrompt === userPrompt || userPrompt === undefined;
 }
 
 export interface AssistantDeliveryCache {
@@ -261,14 +267,15 @@ export function createAssistantDeliveryCache(): AssistantDeliveryCache {
 
   const textFor = (input: AssistantDeliveryRequest): Promise<string> => {
     const key = deliveryCacheKey(input.threadId, input.messageId);
+    const userPrompt = presentOption(input.userPrompt);
     const cached = recall(key);
-    if (cached !== undefined && sameDelivery(cached, input.sourceText)) {
+    if (cached !== undefined && sameDelivery(cached, input.sourceText, userPrompt)) {
       return Promise.resolve(cached.text);
     }
     const pending = inflight.get(key);
     if (pending !== undefined) {
       return pending.then((entry) => {
-        if (sameDelivery(entry, input.sourceText)) return entry.text;
+        if (sameDelivery(entry, input.sourceText, userPrompt)) return entry.text;
         if (inflight.get(key) === pending) inflight.delete(key);
         return textFor(input);
       });
@@ -283,12 +290,13 @@ export function createAssistantDeliveryCache(): AssistantDeliveryCache {
       },
       {
         providerTurnId: input.providerTurnId,
-        ...(input.userPrompt === undefined ? {} : { userPrompt: input.userPrompt }),
+        ...(userPrompt === undefined ? {} : { userPrompt }),
       },
     ).then((gated) => {
       const entry = {
         sourceText: input.sourceText,
         text: assistantDeliveryText(input.sourceText, gated),
+        userPrompt,
       };
       remember(key, entry);
       return entry;
