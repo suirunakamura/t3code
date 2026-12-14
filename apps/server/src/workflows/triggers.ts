@@ -45,6 +45,7 @@ export interface OpenedTrigger {
   readonly project: string;
   readonly labels?: ReadonlyArray<string> | undefined;
   readonly query?: string | undefined;
+  readonly admit?: ((value: any) => boolean) | undefined;
 }
 /** `Fires` is what the trigger gives the run it starts. */
 export type Trigger<Fires> = (ScheduleTrigger | WebhookTrigger | OpenedTrigger) & {
@@ -172,8 +173,9 @@ export const issuesOpened = (options: {
   readonly project: string;
   readonly labels?: ReadonlyArray<string>;
   readonly query?: string;
+  readonly admit?: (value: Issue) => boolean;
 }): Trigger<Issue> => {
-  checkOptions("issues.opened", options, ["project", "labels", "query"]);
+  checkOptions("issues.opened", options, ["project", "labels", "query", "admit"]);
   return { kind: "issues", id: openedId("issues", options), ...options };
 };
 
@@ -184,7 +186,8 @@ export const issuesOpened = (options: {
 export const pullRequestsOpened = (options: {
   readonly project: string;
   readonly query?: string;
+  readonly admit?: (value: PullRequest) => boolean;
 }): Trigger<PullRequest> => {
-  checkOptions("pullRequests.opened", options, ["project", "query"]);
+  checkOptions("pullRequests.opened", options, ["project", "query", "admit"]);
   return { kind: "pullRequests", id: openedId("pullRequests", options), ...options };
 };

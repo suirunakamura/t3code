@@ -617,6 +617,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                 // workflow turns down is passed over, so it does not hold back the ones after it.
                 const key = `trigger:${id}:${entry.url}`;
                 if (!turnedDown.has(key) && !(yield* store.runSeen(definition.name, key))) {
+                  if (trigger.admit && !trigger.admit(entry)) {
+                    break;
+                  }
                   yield* start(definition.name, entry, { idempotencyKey: key }).pipe(
                     // What started the run is the first thing it touched.
                     Effect.flatMap(({ runId }) =>
