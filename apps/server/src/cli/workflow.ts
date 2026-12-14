@@ -226,18 +226,23 @@ const cancelCommand = Command.make("cancel", {
             reason: flags.reason,
           });
         }
-        const results: Array<{
+        type BatchCancelOutcome = {
           readonly runId: string;
           readonly status: "cancelled" | "no_op" | "error";
           readonly detail?: string;
-        }> = [];
+        };
+        const results: Array<BatchCancelOutcome> = [];
         let failed = false;
         for (const runId of flags.runs) {
-          const outcome = yield* readRun(tools, runId).pipe(
-            Effect.flatMap((before) => {
+          const outcome: BatchCancelOutcome = yield* readRun(tools, runId).pipe(
+            Effect.flatMap((before): Effect.Effect<BatchCancelOutcome, unknown> => {
               const skipped = noOpReason("cancel", before.run);
               if (skipped !== undefined) {
-                return Effect.succeed({ runId, status: "no_op" as const, detail: skipped });
+                return Effect.succeed<BatchCancelOutcome>({
+                  runId,
+                  status: "no_op",
+                  detail: skipped,
+                });
               }
               return tools
                 .call(
@@ -249,13 +254,13 @@ const cancelCommand = Command.make("cancel", {
                   },
                   RunResult,
                 )
-                .pipe(Effect.as({ runId, status: "cancelled" as const }));
+                .pipe(Effect.as<BatchCancelOutcome>({ runId, status: "cancelled" }));
             }),
             Effect.catch((error) => {
               failed = true;
-              return Effect.succeed({
+              return Effect.succeed<BatchCancelOutcome>({
                 runId,
-                status: "error" as const,
+                status: "error",
                 detail: String(error),
               });
             }),
@@ -267,12 +272,14 @@ const cancelCommand = Command.make("cancel", {
         } else {
           for (const item of results) {
             yield* Console.log(
-              item.detail ? `${item.runId}: ${item.status} (${item.detail})` : `${item.runId}: ${item.status}`,
+              item.detail
+                ? `${item.runId}: ${item.status} (${item.detail})`
+                : `${item.runId}: ${item.status}`,
             );
           }
         }
         if (failed) {
-          return yield* Effect.fail(new ThreadUsageError({ detail: "One or more runs failed to cancel." }));
+          return yield* new ThreadUsageError({ detail: "One or more runs failed to cancel." });
         }
       }),
     ).pipe(reportThreadErrors),
