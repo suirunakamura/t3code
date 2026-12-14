@@ -207,16 +207,75 @@ const resumeCommand = Command.make("resume", {
 
 const cancelCommand = Command.make("cancel", {
   ...projectLocationFlags,
-  run: runArgument,
+  runs: Argument.variadic(runArgument, { min: 1 }),
   reason: Flag.String("reason").pipe(
     Flag.withDescription("Why, kept as the run's detail."),
     Flag.optional,
   ),
   json: jsonFlag,
 }).pipe(
-  Command.withDescription("Cancel a run."),
+  Command.withDescription("Cancel one or more runs."),
   Command.withHandler((flags) =>
-    withThreadTools(flags, (tools) => steer(tools, "cancel", flags)).pipe(reportThreadErrors),
+    withThreadTools(
+      flags,
+      Effect.fn("cli.workflow.cancel")(function* (tools) {
+        if (flags.runs.length === 1) {
+          return yield* steer(tools, "cancel", {
+            run: flags.runs[0]!,
+            json: flags.json,
+            reason: flags.reason,
+          });
+        }
+        const results: Array<{
+          readonly runId: string;
+          readonly status: "cancelled" | "no_op" | "error";
+          readonly detail?: string;
+        }> = [];
+        let failed = false;
+        for (const runId of flags.runs) {
+          const outcome = yield* readRun(tools, runId).pipe(
+            Effect.flatMap((before) => {
+              const skipped = noOpReason("cancel", before.run);
+              if (skipped !== undefined) {
+                return Effect.succeed({ runId, status: "no_op" as const, detail: skipped });
+              }
+              return tools
+                .call(
+                  "t3_workflow",
+                  {
+                    action: "cancel",
+                    runId,
+                    ...(Option.isSome(flags.reason) ? { reason: flags.reason.value } : {}),
+                  },
+                  RunResult,
+                )
+                .pipe(Effect.as({ runId, status: "cancelled" as const }));
+            }),
+            Effect.catch((error) => {
+              failed = true;
+              return Effect.succeed({
+                runId,
+                status: "error" as const,
+                detail: String(error),
+              });
+            }),
+          );
+          results.push(outcome);
+        }
+        if (flags.json) {
+          yield* printJson(results);
+        } else {
+          for (const item of results) {
+            yield* Console.log(
+              item.detail ? `${item.runId}: ${item.status} (${item.detail})` : `${item.runId}: ${item.status}`,
+            );
+          }
+        }
+        if (failed) {
+          return yield* Effect.fail(new ThreadUsageError({ detail: "One or more runs failed to cancel." }));
+        }
+      }),
+    ).pipe(reportThreadErrors),
   ),
 );
 
