@@ -1,10 +1,11 @@
+// oxlint-disable effecttsgo/node-builtin-import -- synchronous/Promise-based delivery gate helper
 import * as NodeChildProcess from "node:child_process";
-import * as NodeFs from "node:fs";
-import * as NodeOs from "node:os";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 const DEFAULT_SCRIPT = NodePath.join(
-  NodeOs.homedir(),
+  NodeOS.homedir(),
   ".t3",
   "ops-main",
   "ops",
@@ -13,6 +14,13 @@ const DEFAULT_SCRIPT = NodePath.join(
 );
 
 const ENV_PATH = "T3_WORKSPACE_ASSISTANT_FINALIZE_GATE";
+const DEFAULT_RECEIPTS_DIR = NodePath.join(
+  NodeOS.homedir(),
+  ".t3",
+  "ops-state",
+  "material-claim-receipts",
+);
+const ENV_RECEIPTS_DIR = "T3_MATERIAL_CLAIM_RECEIPTS_DIR";
 
 export type GateResult =
   | { readonly kind: "unchanged" }
@@ -22,11 +30,14 @@ export type GateResult =
       readonly allow: boolean;
       readonly reason?: string;
       readonly action?: string;
+      readonly requestedClaimTypes?: ReadonlyArray<string>;
+      readonly repairGuidance?: ReadonlyArray<string>;
     };
 
 export interface WorkspaceAssistantDeliveryGateOptions {
   readonly providerTurnId?: string | null;
   readonly userPrompt?: string | null;
+  readonly materialClaimReceipts?: Readonly<Record<string, unknown>> | null;
 }
 
 /** Fields the gate reads. A completed assistant turn item satisfies this. */
@@ -45,6 +56,7 @@ export interface AssistantDeliveryRequest {
   readonly runId: string | null;
   readonly providerTurnId: string | null;
   readonly userPrompt?: string | null;
+  readonly materialClaimReceipts?: Readonly<Record<string, unknown>> | null;
 }
 
 const DELIVERY_GATE_BLOCKED_PREFIX = "[DELIVERY_GATE_BLOCKED ";
@@ -71,14 +83,14 @@ function resolveGateScript(): string | null {
   const fromEnv = process.env[ENV_PATH]?.trim();
   if (fromEnv) {
     try {
-      NodeFs.accessSync(fromEnv, NodeFs.constants.X_OK);
+      NodeFS.accessSync(fromEnv, NodeFS.constants.X_OK);
       return fromEnv;
     } catch {
       return null;
     }
   }
   try {
-    NodeFs.accessSync(DEFAULT_SCRIPT, NodeFs.constants.X_OK);
+    NodeFS.accessSync(DEFAULT_SCRIPT, NodeFS.constants.X_OK);
     return DEFAULT_SCRIPT;
   } catch {
     return null;
@@ -91,27 +103,96 @@ function presentOption(value: string | null | undefined): string | undefined {
   return trimmed === "" ? undefined : trimmed;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sanitizeReceiptKey(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed === "" || trimmed.includes("..")) return null;
+  return trimmed.replace(/[:/\\]/g, "_");
+}
+
+function readReceiptBundleFile(filePath: string): Record<string, unknown> | undefined {
+  try {
+    const raw = NodeFS.readFileSync(filePath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainRecord(parsed) || Object.keys(parsed).length === 0) return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveMaterialClaimReceipts(
+  item: Pick<AssistantDeliveryGateInput, "threadId" | "runId">,
+  options?: WorkspaceAssistantDeliveryGateOptions,
+): Readonly<Record<string, unknown>> | undefined {
+  if (
+    isPlainRecord(options?.materialClaimReceipts) &&
+    Object.keys(options.materialClaimReceipts).length > 0
+  ) {
+    return options.materialClaimReceipts;
+  }
+  const dir = process.env[ENV_RECEIPTS_DIR]?.trim() || DEFAULT_RECEIPTS_DIR;
+  const candidates: Array<string> = [];
+  if (typeof item.runId === "string") {
+    const runKey = sanitizeReceiptKey(item.runId);
+    if (runKey !== null) candidates.push(NodePath.join(dir, `${runKey}.json`));
+  }
+  const threadKey = sanitizeReceiptKey(item.threadId);
+  if (threadKey !== null) candidates.push(NodePath.join(dir, `${threadKey}.json`));
+  for (const candidate of candidates) {
+    const bundle = readReceiptBundleFile(candidate);
+    if (bundle !== undefined) return bundle;
+  }
+  return undefined;
+}
+
+function stringArrayOption(value: unknown): ReadonlyArray<string> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.filter((entry): entry is string => typeof entry === "string");
+  return items.length > 0 ? items : undefined;
+}
+
 function parseGateStdout(stdout: string): {
   text: string;
   allow: boolean;
   reason?: string;
   action?: string;
+  requestedClaimTypes?: ReadonlyArray<string>;
+  repairGuidance?: ReadonlyArray<string>;
 } | null {
   const trimmed = stdout.trim();
   if (trimmed === "") return null;
   try {
     const parsed = JSON.parse(trimmed) as {
       text?: unknown;
-      verdict?: { allow?: unknown; reason?: unknown; action?: unknown };
+      verdict?: {
+        allow?: unknown;
+        reason?: unknown;
+        action?: unknown;
+        requested_claim_types?: unknown;
+        repair_guidance?: unknown;
+      };
+      response_shape?: {
+        repair_guidance?: unknown;
+      };
     };
     if (typeof parsed.text !== "string") return null;
     const reason = typeof parsed.verdict?.reason === "string" ? parsed.verdict.reason : undefined;
     const action = typeof parsed.verdict?.action === "string" ? parsed.verdict.action : undefined;
+    const requestedClaimTypes = stringArrayOption(parsed.verdict?.requested_claim_types);
+    const repairGuidance =
+      stringArrayOption(parsed.verdict?.repair_guidance) ??
+      stringArrayOption(parsed.response_shape?.repair_guidance);
     return {
       text: parsed.text,
       allow: parsed.verdict?.allow === true,
       ...(reason === undefined ? {} : { reason }),
       ...(action === undefined ? {} : { action }),
+      ...(requestedClaimTypes === undefined ? {} : { requestedClaimTypes }),
+      ...(repairGuidance === undefined ? {} : { repairGuidance }),
     };
   } catch {
     return null;
@@ -154,6 +235,10 @@ function appliedGateResult(
     allow: parsed.allow,
     ...(parsed.reason === undefined ? {} : { reason: parsed.reason }),
     ...(parsed.action === undefined ? {} : { action: parsed.action }),
+    ...(parsed.requestedClaimTypes === undefined
+      ? {}
+      : { requestedClaimTypes: parsed.requestedClaimTypes }),
+    ...(parsed.repairGuidance === undefined ? {} : { repairGuidance: parsed.repairGuidance }),
   };
 }
 
@@ -204,11 +289,13 @@ export function applyWorkspaceAssistantDeliveryGate(
   if (script === null) return Promise.resolve({ kind: "unchanged" });
   const providerTurnId = presentOption(options?.providerTurnId);
   const userPrompt = presentOption(options?.userPrompt);
+  const materialClaimReceipts = resolveMaterialClaimReceipts(item, options);
   const payload = JSON.stringify({
     threadId: item.threadId,
     runId: item.runId ?? undefined,
     ...(providerTurnId === undefined ? {} : { providerTurnId }),
     ...(userPrompt === undefined ? {} : { userPrompt }),
+    ...(materialClaimReceipts === undefined ? {} : { materialClaimReceipts }),
     text: item.text,
     feasibilityTier: "UNKNOWN",
   });
@@ -291,6 +378,9 @@ export function createAssistantDeliveryCache(): AssistantDeliveryCache {
       {
         providerTurnId: input.providerTurnId,
         ...(userPrompt === undefined ? {} : { userPrompt }),
+        ...(input.materialClaimReceipts === undefined
+          ? {}
+          : { materialClaimReceipts: input.materialClaimReceipts }),
       },
     ).then((gated) => {
       const entry = {
