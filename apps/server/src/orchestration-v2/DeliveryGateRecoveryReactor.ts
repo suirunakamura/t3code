@@ -44,22 +44,34 @@ function buildRecoveryPrompt(reason: string): string {
   ].join("\n");
 }
 
+function isRecoveryTrigger(
+  event: OrchestrationV2DomainEvent,
+): event is Extract<OrchestrationV2DomainEvent, { type: "message.updated" | "run.updated" }> {
+  if (event.type === "run.updated") return event.payload.status === "completed";
+  return (
+    event.type === "message.updated" &&
+    event.payload.role === "assistant" &&
+    !event.payload.streaming &&
+    parseBlockedDeliveryPrefix(event.payload.text) !== null
+  );
+}
+
 const make = Effect.gen(function* () {
   const engine = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
 
   const handle: DeliveryGateRecoveryReactor["Service"]["handle"] = Effect.fnUntraced(
     function* (event) {
-      if (event.type !== "message.updated") return;
-      const message = event.payload;
-      if (message.role !== "assistant" || message.streaming) return;
-      const blocked = parseBlockedDeliveryPrefix(message.text);
-      if (blocked === null) return;
+      if (!isRecoveryTrigger(event)) return;
 
-      const { thread, runs, messages } = yield* projections.getThreadRecords(event.threadId, [
-        "runs",
-        "messages",
-      ]);
+      const runId = event.type === "run.updated" ? event.payload.id : event.payload.runId;
+      // Every finished turn reaches here, so read only the latest run and the
+      // source run's messages, never the thread's whole history.
+      const { thread, runs, messages } = yield* projections.getThreadRecords(
+        event.threadId,
+        ["runs", "messages"],
+        { latestRunLimit: 1, messageRunIds: runId === null ? [] : [runId] },
+      );
       if (
         thread.archivedAt !== null ||
         thread.deletedAt !== null ||
@@ -68,22 +80,32 @@ const make = Effect.gen(function* () {
         return;
       }
 
+      // Recover only the latest run, and only once it has finished. A blocked
+      // message in the middle of a turn is not the answer, and a later turn
+      // (running or queued) means the thread has already moved on.
+      const sourceRun = runs.find((run) => run.id === runId);
+      if (runId !== null && sourceRun?.status !== "completed") return;
+
+      // Only the turn's last assistant message counts as its answer.
+      const message =
+        runId === null
+          ? event.type === "message.updated"
+            ? event.payload
+            : undefined
+          : messages.filter((entry) => entry.role === "assistant").at(-1);
+      if (message === undefined || message.streaming) return;
+      const blocked = parseBlockedDeliveryPrefix(message.text);
+      if (blocked === null) return;
+
       // Max 1 automatic re-drive per blocked turn: never re-drive a turn that was
       // already started by delivery-gate recovery.
-      const sourceRun =
-        message.runId === null ? undefined : runs.find((run) => run.id === message.runId);
       if (sourceRun?.userMessageId?.startsWith(RECOVERY_MESSAGE_PREFIX)) {
         return;
       }
 
+      // The command id is deterministic, so a repeated event dispatches once.
       const key = `${event.threadId}:${message.id}`;
       const recoveryMessageId = MessageId.make(`${RECOVERY_MESSAGE_PREFIX}${key}`);
-      if (
-        messages.some((existing) => existing.id === recoveryMessageId) ||
-        runs.some((run) => run.userMessageId === recoveryMessageId)
-      ) {
-        return;
-      }
 
       yield* engine.dispatch({
         type: "message.dispatch",
@@ -114,9 +136,7 @@ const make = Effect.gen(function* () {
     const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();
     yield* forkParked(
       Stream.runForEach(engine.streamDomainEvents, (event) =>
-        event.type === "message.updated"
-          ? threadReactions.run(event.threadId, handle(event))
-          : Effect.void,
+        isRecoveryTrigger(event) ? threadReactions.run(event.threadId, handle(event)) : Effect.void,
       ).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("delivery gate recovery event stream failed", { cause }),
