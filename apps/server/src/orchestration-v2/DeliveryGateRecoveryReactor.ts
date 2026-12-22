@@ -5,7 +5,6 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Scope from "effect/Scope";
@@ -65,10 +64,14 @@ const make = Effect.gen(function* () {
     function* (event) {
       if (!isRecoveryTrigger(event)) return;
 
-      const { thread, runs, messages } = yield* projections.getThreadRecords(event.threadId, [
-        "runs",
-        "messages",
-      ]);
+      const runId = event.type === "run.updated" ? event.payload.id : event.payload.runId;
+      // Every finished turn reaches here, so read only the latest run and the
+      // source run's messages, never the thread's whole history.
+      const { thread, runs, messages } = yield* projections.getThreadRecords(
+        event.threadId,
+        ["runs", "messages"],
+        { latestRunLimit: 1, messageRunIds: runId === null ? [] : [runId] },
+      );
       if (
         thread.archivedAt !== null ||
         thread.deletedAt !== null ||
@@ -77,29 +80,19 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const runId = event.type === "run.updated" ? event.payload.id : event.payload.runId;
-      const sourceRun = runId === null ? undefined : runs.find((run) => run.id === runId);
-
-      // Recover only a turn that has finished. A blocked message in the middle of a
-      // turn is not the answer, and queuing on it sends a message while the agent is
-      // still working.
+      // Recover only the latest run, and only once it has finished. A blocked
+      // message in the middle of a turn is not the answer, and a later turn
+      // (running or queued) means the thread has already moved on.
+      const sourceRun = runs.find((run) => run.id === runId);
       if (runId !== null && sourceRun?.status !== "completed") return;
-      // A later turn (running or queued) means the thread has already moved on.
-      if (sourceRun !== undefined && runs.some((run) => run.ordinal > sourceRun.ordinal)) return;
 
       // Only the turn's last assistant message counts as its answer.
       const message =
-        sourceRun === undefined
+        runId === null
           ? event.type === "message.updated"
             ? event.payload
             : undefined
-          : messages
-              .filter((entry) => entry.runId === sourceRun.id && entry.role === "assistant")
-              .toSorted(
-                (left, right) =>
-                  DateTime.toEpochMillis(left.createdAt) - DateTime.toEpochMillis(right.createdAt),
-              )
-              .at(-1);
+          : messages.filter((entry) => entry.role === "assistant").at(-1);
       if (message === undefined || message.streaming) return;
       const blocked = parseBlockedDeliveryPrefix(message.text);
       if (blocked === null) return;
@@ -110,14 +103,9 @@ const make = Effect.gen(function* () {
         return;
       }
 
+      // The command id is deterministic, so a repeated event dispatches once.
       const key = `${event.threadId}:${message.id}`;
       const recoveryMessageId = MessageId.make(`${RECOVERY_MESSAGE_PREFIX}${key}`);
-      if (
-        messages.some((existing) => existing.id === recoveryMessageId) ||
-        runs.some((run) => run.userMessageId === recoveryMessageId)
-      ) {
-        return;
-      }
 
       yield* engine.dispatch({
         type: "message.dispatch",
