@@ -36,6 +36,8 @@ export interface ProjectionMaintenanceV2Shape {
       readonly deletedEventCount: number;
       readonly deletedReceiptCount: number;
       readonly purgedRowCount: number;
+      readonly truncatedTurnItemCount: number;
+      readonly truncatedEventCount: number;
       readonly reclaimableBytes: number;
     },
     ProjectionMaintenanceError
@@ -56,8 +58,11 @@ export class ProjectionMaintenanceV2 extends Context.Service<
 
 // Reconnect replay and command-id retries read this tail; older cursors resync from a snapshot.
 const RETAINED_EVENT_HISTORY = Duration.days(1);
+// Keep recent tool outputs for 7 days; older terminal payloads are stripped to bound DB growth.
+const RETAINED_TOOL_OUTPUT_HISTORY = Duration.days(7);
 // Small pages bound work on the reader worker and synchronous fallback.
 const PAGE_SIZE = 50;
+const TRUNCATE_BATCH_SIZE = 200;
 const REFERENCE_SCAN_WINDOW = 1000;
 const HEAD_SCAN_STREAMS = 500;
 // Bounds how long one purge statement holds the writer: on a real database a 500-row batch of
@@ -816,6 +821,111 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         ),
       );
 
+    const truncateStaleTurnItemPayloads = Effect.fnUntraced(function* (
+      cutoffIso: string,
+      betweenPages: Effect.Effect<void>,
+    ) {
+      let truncatedTurnItemCount = 0;
+      let afterRowid = 0;
+      while (true) {
+        const rows = yield* sql<{ readonly rowid: number; readonly type: string }>`
+          SELECT rowid, type
+          FROM orchestration_v2_projection_turn_items
+          WHERE rowid > ${afterRowid}
+            AND type IN ('command_execution', 'dynamic_tool', 'file_search', 'web_search')
+            AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+            AND inline_work_output = 0
+            AND updated_at < ${cutoffIso}
+            AND json_valid(payload_json)
+            AND (
+              (type IN ('command_execution', 'dynamic_tool') AND json_type(payload_json, '$.output') IS NOT NULL)
+              OR (type IN ('file_search', 'web_search') AND json_type(payload_json, '$.results') IS NOT NULL)
+            )
+          ORDER BY rowid
+          LIMIT ${TRUNCATE_BATCH_SIZE}
+        `.pipe(NodeSqliteClient.readOnly);
+        if (rows.length === 0) break;
+        const outputRowids = rows
+          .filter((row) => row.type === "command_execution" || row.type === "dynamic_tool")
+          .map((row) => row.rowid);
+        const resultsRowids = rows
+          .filter((row) => row.type === "file_search" || row.type === "web_search")
+          .map((row) => row.rowid);
+        if (outputRowids.length > 0) {
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_remove(payload_json, '$.output')
+            WHERE ${sql.in("rowid", outputRowids)}
+          `;
+          truncatedTurnItemCount += outputRowids.length;
+        }
+        if (resultsRowids.length > 0) {
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = json_remove(payload_json, '$.results')
+            WHERE ${sql.in("rowid", resultsRowids)}
+          `;
+          truncatedTurnItemCount += resultsRowids.length;
+        }
+        yield* betweenPages;
+        if (rows.length < TRUNCATE_BATCH_SIZE) break;
+        afterRowid = rows.at(-1)!.rowid;
+      }
+
+      let truncatedEventCount = 0;
+      let afterSequence = 0;
+      while (true) {
+        const rows = yield* sql<{ readonly sequence: number; readonly item_type: string }>`
+          SELECT sequence, json_extract(payload_json, '$.type') AS item_type
+          FROM orchestration_events
+          WHERE sequence > ${afterSequence}
+            AND application_event_version = 2
+            AND aggregate_kind = 'thread'
+            AND event_type = 'turn-item.updated'
+            AND occurred_at < ${cutoffIso}
+            AND json_valid(payload_json)
+            AND json_extract(payload_json, '$.type') IN ('command_execution', 'dynamic_tool', 'file_search', 'web_search')
+            AND json_extract(payload_json, '$.status') IN ('completed', 'failed', 'cancelled', 'interrupted')
+            AND (
+              (json_extract(payload_json, '$.type') IN ('command_execution', 'dynamic_tool') AND json_type(payload_json, '$.output') IS NOT NULL)
+              OR (json_extract(payload_json, '$.type') IN ('file_search', 'web_search') AND json_type(payload_json, '$.results') IS NOT NULL)
+            )
+          ORDER BY sequence
+          LIMIT ${TRUNCATE_BATCH_SIZE}
+        `.pipe(NodeSqliteClient.readOnly);
+        if (rows.length === 0) break;
+        const outputSequences = rows
+          .filter(
+            (row) => row.item_type === "command_execution" || row.item_type === "dynamic_tool",
+          )
+          .map((row) => row.sequence);
+        const resultsSequences = rows
+          .filter((row) => row.item_type === "file_search" || row.item_type === "web_search")
+          .map((row) => row.sequence);
+        if (outputSequences.length > 0) {
+          yield* sql`
+            UPDATE orchestration_events
+            SET payload_json = json_remove(payload_json, '$.output')
+            WHERE ${sql.in("sequence", outputSequences)}
+          `;
+          truncatedEventCount += outputSequences.length;
+        }
+        if (resultsSequences.length > 0) {
+          yield* sql`
+            UPDATE orchestration_events
+            SET payload_json = json_remove(payload_json, '$.results')
+            WHERE ${sql.in("sequence", resultsSequences)}
+          `;
+          truncatedEventCount += resultsSequences.length;
+        }
+        yield* betweenPages;
+        if (rows.length < TRUNCATE_BATCH_SIZE) break;
+        afterSequence = rows.at(-1)!.sequence;
+      }
+
+      return { truncatedTurnItemCount, truncatedEventCount };
+    });
+
     // A pass prunes through the mark the previous pass left once that mark is a day old, so
     // at least RETAINED_EVENT_HISTORY of events always remains. Receipts stay for idempotency.
     const pruneEventStore = Effect.fn("ProjectionMaintenance.pruneEventStore")(
@@ -879,6 +989,14 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           yield* writeMetadata(LEGACY_RECEIPTS_THROUGH, legacy.legacyReceiptsThrough, now);
         }
 
+        const cutoffIso = new Date(
+          DateTime.toEpochMillis(now) - Duration.toMillis(RETAINED_TOOL_OUTPUT_HISTORY),
+        ).toISOString();
+        const truncated = yield* truncateStaleTurnItemPayloads(
+          cutoffIso,
+          offline ? Effect.void : betweenPages,
+        );
+
         const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
         const pageSizeRows = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
         const reclaimableBytes =
@@ -888,6 +1006,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           deletedEventCount,
           deletedReceiptCount: legacy.deletedReceiptCount,
           purgedRowCount,
+          truncatedTurnItemCount: truncated.truncatedTurnItemCount,
+          truncatedEventCount: truncated.truncatedEventCount,
           reclaimableBytes,
         };
       },
