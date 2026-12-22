@@ -32,6 +32,8 @@ export type GateResult =
       readonly action?: string;
       readonly requestedClaimTypes?: ReadonlyArray<string>;
       readonly repairGuidance?: ReadonlyArray<string>;
+      /** Gate rewrote unverified claims into observational wording that re-passed the gate. */
+      readonly observational?: boolean;
     };
 
 export interface WorkspaceAssistantDeliveryGateOptions {
@@ -76,6 +78,9 @@ function failClosedBlockedDeliveryText(
 export function assistantDeliveryText(sourceText: string, gated: GateResult): string {
   if (gated.kind !== "applied") return sourceText;
   if (gated.allow) return gated.text;
+  // Retry turn: the gate already rewrote unverified claims as observations and
+  // re-checked that body. Deliver it without the raw BLOCKED prefix.
+  if (gated.observational === true) return gated.text;
   return failClosedBlockedDeliveryText(gated.text, gated);
 }
 
@@ -162,12 +167,14 @@ function parseGateStdout(stdout: string): {
   action?: string;
   requestedClaimTypes?: ReadonlyArray<string>;
   repairGuidance?: ReadonlyArray<string>;
+  observational?: boolean;
 } | null {
   const trimmed = stdout.trim();
   if (trimmed === "") return null;
   try {
     const parsed = JSON.parse(trimmed) as {
       text?: unknown;
+      delivery_form?: unknown;
       verdict?: {
         allow?: unknown;
         reason?: unknown;
@@ -189,6 +196,7 @@ function parseGateStdout(stdout: string): {
     return {
       text: parsed.text,
       allow: parsed.verdict?.allow === true,
+      ...(parsed.delivery_form === "observational" ? { observational: true } : {}),
       ...(reason === undefined ? {} : { reason }),
       ...(action === undefined ? {} : { action }),
       ...(requestedClaimTypes === undefined ? {} : { requestedClaimTypes }),
@@ -233,6 +241,7 @@ function appliedGateResult(
     kind: "applied",
     text: parsed.text,
     allow: parsed.allow,
+    ...(parsed.observational === true ? { observational: true } : {}),
     ...(parsed.reason === undefined ? {} : { reason: parsed.reason }),
     ...(parsed.action === undefined ? {} : { action: parsed.action }),
     ...(parsed.requestedClaimTypes === undefined
