@@ -168,6 +168,7 @@ import {
   unattendedSteerAllowed,
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
+import { RECOVERY_MESSAGE_PREFIX, recoveryStillCurrent } from "./DeliveryGateRecovery.ts";
 import { idleCompactionWindow } from "./IdleCompaction.ts";
 import {
   ContextHandoffServiceV2,
@@ -8483,10 +8484,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
 
+    // Recheck under the thread lock: start_immediately can otherwise queue
+    // behind a user turn that won the race with the completion reactor.
+    const staleRecovery =
+      command.creationSource === "server" &&
+      command.messageId.startsWith(RECOVERY_MESSAGE_PREFIX) &&
+      !recoveryStillCurrent(command.threadId, projection.runs, command.messageId);
+
     // The service checked eligibility on an earlier snapshot. Recheck it here so a Snooze, Settle,
     // selection change or cache expiry that committed since drops the /compact instead of being
     // undone; a run or a delegated result that landed since makes the thread busy.
-    if (
+    const staleCompaction =
       command.idleCompaction === "beforeCacheExpires" &&
       (idleCompactionWindow(projection, DateTime.toEpochMillis(yield* DateTime.now)) === null ||
         projection.runs.some(
@@ -8498,8 +8506,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               !projection.messages.some(
                 (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
               )),
-        ))
-    ) {
+        ));
+    if (staleRecovery || staleCompaction) {
       yield* emit(
         events,
         command,

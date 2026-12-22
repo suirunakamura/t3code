@@ -1,9 +1,4 @@
-import {
-  CommandId,
-  MessageId,
-  type OrchestrationV2DomainEvent,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { CommandId, type OrchestrationV2DomainEvent, type ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -13,11 +8,15 @@ import * as Stream from "effect/Stream";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
 import { forkParked } from "../serverActivation.ts";
+import {
+  RECOVERY_MESSAGE_PREFIX,
+  recoveryMessageId,
+  recoveryStillCurrent,
+} from "./DeliveryGateRecovery.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 const DELIVERY_GATE_BLOCKED_RE = /^\[DELIVERY_GATE_BLOCKED reason=([^\s\]]+) action=([^\s\]]+)\]/;
-const RECOVERY_MESSAGE_PREFIX = "message:delivery-gate-recovery:";
 const RECOVERY_COMMAND_PREFIX = "server:delivery-gate-recovery:";
 
 export class DeliveryGateRecoveryReactor extends Context.Service<
@@ -50,49 +49,68 @@ const make = Effect.gen(function* () {
 
   const handle: DeliveryGateRecoveryReactor["Service"]["handle"] = Effect.fnUntraced(
     function* (event) {
-      if (event.type !== "message.updated") return;
-      const message = event.payload;
-      if (message.role !== "assistant" || message.streaming) return;
-      const blocked = parseBlockedDeliveryPrefix(message.text);
-      if (blocked === null) return;
+      if (event.type !== "run.updated" || event.payload.status !== "completed") return;
+      const sourceRun = event.payload;
+      if (sourceRun.userMessageId?.startsWith(RECOVERY_MESSAGE_PREFIX)) return;
 
-      const { thread, runs, messages } = yield* projections.getThreadRecords(event.threadId, [
-        "runs",
-        "messages",
-      ]);
+      const messageId = recoveryMessageId(event.threadId, sourceRun);
+      const { thread, runs, messages, turnItems } = yield* projections.getThreadRecords(
+        event.threadId,
+        ["runs", "messages", "turnItems"],
+        {
+          runStatuses: ["queued", "preparing", "starting", "running", "waiting"],
+          includeLatestExecutedRun: true,
+          messageRunIds: [sourceRun.id],
+          messageRoles: ["assistant"],
+          turnItemRunIds: [sourceRun.id],
+          turnItemTypes: ["assistant_message"],
+        },
+      );
       if (
         thread.archivedAt !== null ||
         thread.deletedAt !== null ||
-        thread.lineage.parentThreadId !== null
+        thread.lineage.parentThreadId !== null ||
+        !recoveryStillCurrent(event.threadId, runs, messageId)
       ) {
         return;
       }
 
-      // Max 1 automatic re-drive per blocked turn: never re-drive a turn that was
-      // already started by delivery-gate recovery.
-      const sourceRun =
-        message.runId === null ? undefined : runs.find((run) => run.id === message.runId);
-      if (sourceRun?.userMessageId?.startsWith(RECOVERY_MESSAGE_PREFIX)) {
-        return;
-      }
-
-      const key = `${event.threadId}:${message.id}`;
-      const recoveryMessageId = MessageId.make(`${RECOVERY_MESSAGE_PREFIX}${key}`);
+      // Select the last root reply before inspecting the gate. A later clean
+      // answer supersedes a blocked intermediate, even in the same provider turn.
+      // Turn items have a timeline ordinal, unlike messages whose timestamps can tie.
+      const item = turnItems.findLast(
+        (entry) =>
+          entry.type === "assistant_message" &&
+          (entry.nodeId === null || entry.nodeId === sourceRun.rootNodeId),
+      );
+      const message =
+        item?.type === "assistant_message"
+          ? messages.find((entry) => entry.id === item.messageId)
+          : messages.findLast(
+              (entry) => entry.nodeId === null || entry.nodeId === sourceRun.rootNodeId,
+            );
+      if (message === undefined || message.streaming) return;
       if (
-        messages.some((existing) => existing.id === recoveryMessageId) ||
-        runs.some((run) => run.userMessageId === recoveryMessageId)
+        item?.type === "assistant_message" &&
+        (item.status !== "completed" ||
+          item.streaming ||
+          item.delivery === "async" ||
+          item.phase === "commentary" ||
+          item.phase === "partial_answer")
       ) {
         return;
       }
+      const blocked = parseBlockedDeliveryPrefix(message.text);
+      if (blocked === null) return;
 
       yield* engine.dispatch({
         type: "message.dispatch",
-        commandId: CommandId.make(`${RECOVERY_COMMAND_PREFIX}${key}`),
+        commandId: CommandId.make(`${RECOVERY_COMMAND_PREFIX}${event.threadId}:${sourceRun.id}`),
         threadId: event.threadId,
-        messageId: recoveryMessageId,
+        messageId,
         text: buildRecoveryPrompt(blocked.reason),
         attachments: [],
-        dispatchMode: { type: "queue_after_active" },
+        dispatchMode: { type: "start_immediately" },
         createdBy: "agent",
         creationSource: "server",
       });
@@ -114,7 +132,7 @@ const make = Effect.gen(function* () {
     const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();
     yield* forkParked(
       Stream.runForEach(engine.streamDomainEvents, (event) =>
-        event.type === "message.updated"
+        event.type === "run.updated" && event.payload.status === "completed"
           ? threadReactions.run(event.threadId, handle(event))
           : Effect.void,
       ).pipe(
