@@ -19,6 +19,7 @@ import * as NodeURL from "node:url";
 import type * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as DatabaseArchive from "./DatabaseArchive.ts";
 import { checkMigrations, checkDatabaseFile, isDatabaseBusy } from "./Migrations.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import { rebuildMessageSearch } from "../orchestration-v2/messageSearchIndex.ts";
@@ -194,6 +195,23 @@ export class DatabaseMaintenance extends Context.Service<
       | DiskSpaceCheckError
       | DatabaseInsufficientSpaceError
       | DatabaseCompactError
+      | Migrator.MigrationError
+    >;
+    /**
+     * Offline only. Dry run by default: reports finished threads older than the cutoff whose
+     * references stay inside the archived set. With `apply`, copies them to a new archive file,
+     * verifies it, then deletes them here. `vacuum` then rewrites the file with mmap off.
+     */
+    readonly archiveOldThreads: (
+      databasePath: string,
+      options: DatabaseArchive.ArchiveOptions & { readonly vacuum: boolean },
+    ) => Effect.Effect<
+      DatabaseArchive.ArchiveReport & { readonly beforeBytes: number; readonly afterBytes: number },
+      | DatabaseMissingError
+      | DatabaseInUseError
+      | DiskSpaceCheckError
+      | DatabaseInsufficientSpaceError
+      | DatabaseArchive.DatabaseArchiveError
       | Migrator.MigrationError
     >;
     /** Deletes only the pre-0.1.0 database; earlier versions still use it. */
@@ -435,6 +453,54 @@ const make = Effect.gen(function* () {
       ),
   );
 
+  const archiveOldThreads = Effect.fn("DatabaseMaintenance.archiveOldThreads")(
+    function* (
+      databasePath: string,
+      options: DatabaseArchive.ArchiveOptions & { readonly vacuum: boolean },
+    ) {
+      const { resolved, file } = yield* locate(databasePath);
+      yield* checkBeforeMaintenance(resolved);
+      const filename = `${NodeURL.pathToFileURL(resolved).href}?mode=rw`;
+      const report = yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* lockExclusively(databasePath);
+        yield* applyOfflinePragmas(sql);
+        if (options.apply && options.vacuum) {
+          // Fail before archiving if VACUUM could not finish afterwards.
+          const storage = yield* readStorage;
+          yield* checkReclaimSpace(databasePath, storage.databaseBytes - storage.reclaimableBytes);
+        }
+        const result = yield* DatabaseArchive.run(sql, options);
+        if (result.applied && options.vacuum) {
+          // mmap_size is 0 from applyOfflinePragmas, so VACUUM cannot leave stale mapped pages.
+          yield* sql`PRAGMA mmap_size = 0`;
+          yield* sql`VACUUM`;
+          yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+        }
+        return result;
+      }).pipe(
+        Effect.provide(NodeSqliteClient.layer({ filename })),
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+      );
+      const afterBytes = Number((yield* fs.stat(databasePath)).size);
+      return { ...report, beforeBytes: Number(file.size), afterBytes };
+    },
+    (effect, databasePath) =>
+      effect.pipe(
+        Effect.mapError((cause) =>
+          isDomainError(cause) ||
+          cause._tag === "MigrationError" ||
+          cause._tag === "DatabaseArchiveError"
+            ? cause
+            : new DatabaseArchive.DatabaseArchiveError({
+                path: databasePath,
+                reason: String((cause as { cause?: unknown }).cause ?? cause),
+              }),
+        ),
+      ),
+  );
+
   const removeLegacyDatabase = Effect.fn("DatabaseMaintenance.removeLegacyDatabase")(
     function* (databasePath: string) {
       const legacy = legacyPath(databasePath);
@@ -476,7 +542,7 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  return DatabaseMaintenance.of({ inspect, compact, removeLegacyDatabase });
+  return DatabaseMaintenance.of({ inspect, compact, archiveOldThreads, removeLegacyDatabase });
 });
 
 export const layer = Layer.effect(DatabaseMaintenance, make);
