@@ -436,12 +436,40 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
       .withTransaction(
       Effect.gen(function* () {
         yield* sql`PRAGMA defer_foreign_keys = ON`;
-        for (const { table, rows } of counts) {
+        // AFTER DELETE triggers and ON DELETE CASCADE can remove target rows of a later table
+        // before its own DELETE runs, so per-statement changes() is not a valid invariant.
+        // Verify the end state instead: no target rows remain, and no non-target row changed.
+        const totalBefore = new Map<string, number>();
+        for (const { table } of counts) {
+          const [row] = yield* sql.unsafe<{ readonly n: number }>(
+            `SELECT COUNT(*) AS n FROM main.${quote(table.table)}`,
+          );
+          totalBefore.set(table.table, row?.n ?? -1);
+        }
+        for (const { table } of counts) {
           yield* sql.unsafe(`DELETE FROM main.${quote(table.table)} WHERE ${rowFilter(table)}`);
-          const [changed] = yield* sql<{ readonly count: number }>`SELECT changes() AS count`;
-          if ((changed?.count ?? -1) !== rows) {
-            return yield* fail(`Deleted ${changed?.count} rows of ${table.table}, expected ${rows}.`);
+        }
+        for (const { table, rows } of counts) {
+          const name = quote(table.table);
+          const [left] = yield* sql.unsafe<{ readonly n: number }>(
+            `SELECT COUNT(*) AS n FROM main.${name} WHERE ${rowFilter(table)}`,
+          );
+          if ((left?.n ?? -1) !== 0) {
+            return yield* fail(`${left?.n} target rows of ${table.table} remain after deletion.`);
           }
+          const [total] = yield* sql.unsafe<{ readonly n: number }>(
+            `SELECT COUNT(*) AS n FROM main.${name}`,
+          );
+          const expected = (totalBefore.get(table.table) ?? -1) - rows;
+          if ((total?.n ?? -1) !== expected) {
+            return yield* fail(
+              `${table.table} has ${total?.n} rows after deletion, expected ${expected} (non-target rows changed).`,
+            );
+          }
+        }
+        const violations = yield* sql<Record<string, unknown>>`PRAGMA foreign_key_check`;
+        if (violations.length > 0) {
+          return yield* fail(`Foreign key check found ${violations.length} violations after deletion.`);
         }
       }),
       )
