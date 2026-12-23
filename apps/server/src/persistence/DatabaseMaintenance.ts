@@ -263,6 +263,8 @@ const OFFLINE_CACHE_MAX_KIB = 512 * 1024;
 // Offline repair holds the only connection, so it can trade memory and per-commit syncs for speed.
 // temp_store stays on disk: VACUUM builds its whole temp copy there.
 const applyOfflinePragmas = Effect.fnUntraced(function* (sql: SqlClient.SqlClient) {
+  // A shrinking database must not retain memory-mapped pages beyond its new end.
+  yield* sql`PRAGMA mmap_size = 0`;
   yield* sql`PRAGMA synchronous = NORMAL`;
   const cacheKiB = Math.min(
     OFFLINE_CACHE_MAX_KIB,

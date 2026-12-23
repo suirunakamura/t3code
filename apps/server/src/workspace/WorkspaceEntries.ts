@@ -491,7 +491,15 @@ export const make = Effect.gen(function* () {
             if (!isListable(directory) || target.relativePath.split("/").includes(".git")) {
               throw new Error("Directory must not be a network share or inside .git.");
             }
-            const children = await NodeFSP.readdir(directory, { withFileTypes: true });
+            // Refuse oversized directories instead of silently returning an incomplete listing.
+            const children: import("node:fs").Dirent[] = [];
+            const handle = await NodeFSP.opendir(directory);
+            for await (const child of handle) {
+              if (children.length >= 20_000) {
+                throw new Error("Directory contains more than 20,000 entries.");
+              }
+              children.push(child);
+            }
             // Reject canonical ancestors so "Expand all folders" cannot follow a cycle.
             let visitedFolders: Promise<ReadonlyArray<string>> | undefined;
             const loadVisitedFolders = () =>
