@@ -97,7 +97,11 @@ import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
-import { readThreadBackbone, threadBackboneReason } from "./threadBackbone.ts";
+import {
+  readThreadBackbone,
+  type ThreadBackboneReason,
+  threadBackboneReason,
+} from "./threadBackbone.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
@@ -501,6 +505,8 @@ export const layer: Layer.Layer<
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    // Backbone notes owed to a later turn. A restart needs none: it reattaches on session resume.
+    const pendingBackbones = new Map<ThreadId, ThreadBackboneReason>();
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -2895,10 +2901,10 @@ export const layer: Layer.Layer<
       } = handoffContext;
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
       // Slash commands send no context, and a compaction must not be fed the note it will drop.
+      // Their trigger is kept pending: it cannot be derived again once this turn is delivered.
       const backboneForThread = Effect.fn("ProviderTurnStartService.backboneForThread")(function* (
         targetThread: OrchestrationV2ProviderThread,
       ) {
-        if (slashCommand) return undefined;
         const text = yield* readThreadBackbone({
           fileSystem,
           path,
@@ -2911,15 +2917,21 @@ export const layer: Layer.Layer<
           ["turnItems"],
           { turnItemTypes: ["compaction"], turnItemStatuses: ["completed"] },
         );
-        const reason = threadBackboneReason({
-          attemptId: attempt.id,
-          attempts: projection.attempts,
-          providerTurns,
-          providerThread: { ...targetThread, id: providerThread.id },
-          sessionWasLive,
-          compactions: turnItems,
-        });
-        return reason === undefined ? undefined : { text, reason };
+        const reason =
+          threadBackboneReason({
+            attemptId: attempt.id,
+            attempts: projection.attempts,
+            providerTurns,
+            providerThread: { ...targetThread, id: providerThread.id },
+            sessionWasLive,
+            compactions: turnItems,
+          }) ?? pendingBackbones.get(projection.thread.id);
+        if (reason === undefined) return undefined;
+        if (slashCommand) {
+          pendingBackbones.set(projection.thread.id, reason);
+          return undefined;
+        }
+        return { text, reason };
       });
       const loadedBackbone = yield* backboneForThread(loadedProviderThread);
       const sideChatHandoffForThread = (targetThread: OrchestrationV2ProviderThread) => {
@@ -3317,6 +3329,8 @@ export const layer: Layer.Layer<
             ),
           );
           if (backbone !== undefined) {
+            if (backboneFits) pendingBackbones.delete(projection.thread.id);
+            else pendingBackbones.set(projection.thread.id, backbone.reason);
             yield* Effect.logInfo(
               backboneFits ? "Thread backbone attached" : "Thread backbone skipped: input too long",
               {
