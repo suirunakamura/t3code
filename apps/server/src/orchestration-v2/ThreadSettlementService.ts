@@ -18,9 +18,11 @@ import {
 } from "@t3tools/contracts";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FiberSet from "effect/FiberSet";
@@ -59,6 +61,14 @@ type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const SETTLE_SCRIPT_SLOT_TIMEOUT = "5 minutes";
+// Safety-net cadence for time-based settlement (snooze expiry, idle timeout). Threads settle
+// immediately through per-thread event sweeps and merge sweeps; a full scan reads every
+// non-archived thread (tens of thousands on busy servers), so it must not run every minute.
+const FULL_SWEEP_INTERVAL = "10 minutes";
+// Minimum gap between back-to-back full sweeps. Settles produced by a full sweep itself (and
+// archive/delete bursts) re-request a full sweep; without a floor that self-retriggers
+// full-DB scans back to back.
+const FULL_SWEEP_MIN_COOLDOWN_NANOS = 60_000_000_000n;
 
 function toMillis(value: DateTime.Utc | null | undefined): number | null {
   return value == null ? null : DateTime.toEpochMillis(value);
@@ -805,11 +815,29 @@ export const make = Effect.gen(function* () {
   let fullSweepPending = false;
   // A thread that just stopped must not wait behind a full sweep or another thread's host
   // reads: clients hold it in Working only briefly, so a late settle makes it appear and then vanish.
-  const fullSweeps = yield* makeDrainableWorker(() => {
-    // Clear at the start so events during this sweep can request one follow-up.
-    fullSweepPending = false;
-    return runSweep(null);
-  });
+  // Monotonic clock: wall-clock steps (NTP, manual changes) must not stretch or skip the cooldown.
+  let lastFullSweepEndedAtNanos: bigint | null = null;
+  const fullSweeps = yield* makeDrainableWorker(() =>
+    Effect.gen(function* () {
+      if (lastFullSweepEndedAtNanos !== null) {
+        const elapsedNanos = (yield* Clock.currentTimeNanos) - lastFullSweepEndedAtNanos;
+        if (elapsedNanos >= 0n && elapsedNanos < FULL_SWEEP_MIN_COOLDOWN_NANOS) {
+          // Events during the cooldown coalesce into this one pass (pending is still set).
+          yield* Effect.sleep(Duration.nanos(FULL_SWEEP_MIN_COOLDOWN_NANOS - elapsedNanos));
+        }
+      }
+      // Clear after the cooldown, right before the sweep, so events during this sweep can
+      // request one follow-up (which itself waits out the cooldown).
+      fullSweepPending = false;
+      yield* runSweep(null).pipe(
+        Effect.ensuring(
+          Effect.map(Clock.currentTimeNanos, (nowNanos) => {
+            lastFullSweepEndedAtNanos = nowNanos;
+          }),
+        ),
+      );
+    }),
+  );
   const enqueueFullSweep = () =>
     Effect.suspend(() => {
       if (fullSweepPending) return Effect.void;
@@ -1115,7 +1143,7 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         yield* enqueueFullSweep();
         yield* fullSweeps.drain;
-      }).pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.asVoid),
+      }).pipe(Effect.repeat(Schedule.spaced(FULL_SWEEP_INTERVAL)), Effect.asVoid),
     );
     yield* forkParked(
       Stream.runForEach(settingsChanges, (settings) => {
