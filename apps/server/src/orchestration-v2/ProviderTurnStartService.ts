@@ -31,6 +31,7 @@ import {
   NodeId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeOS from "node:os";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -96,6 +97,11 @@ import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
+import {
+  readThreadBackbone,
+  type ThreadBackboneReason,
+  threadBackboneReason,
+} from "./threadBackbone.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
@@ -499,6 +505,8 @@ export const layer: Layer.Layer<
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
+    // Backbone notes owed to a later turn. A restart needs none: it reattaches on session resume.
+    const pendingBackbones = new Map<ThreadId, ThreadBackboneReason>();
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -1563,12 +1571,11 @@ export const layer: Layer.Layer<
         checkpointScope,
         sourceOrdinalWithinScope,
       });
+      const sessionWasLive = yield* providerSessions.isLive(providerSessionId);
       const brokenNativeThread = providerThread.status === "error";
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
-        brokenNativeThread &&
-        providerThread.nativeThreadRef !== null &&
-        !(yield* providerSessions.isLive(providerSessionId));
+        brokenNativeThread && providerThread.nativeThreadRef !== null && !sessionWasLive;
       const sessionResult = yield* Effect.result(
         providerSessions.open({
           threadId: projection.thread.id,
@@ -2893,6 +2900,40 @@ export const layer: Layer.Layer<
         budget,
       } = handoffContext;
       const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
+      // Slash commands send no context, and a compaction must not be fed the note it will drop.
+      // Their trigger is kept pending: it cannot be derived again once this turn is delivered.
+      const backboneForThread = Effect.fn("ProviderTurnStartService.backboneForThread")(function* (
+        targetThread: OrchestrationV2ProviderThread,
+      ) {
+        const text = yield* readThreadBackbone({
+          fileSystem,
+          path,
+          homeDir: NodeOS.homedir(),
+          threadId: projection.thread.id,
+        });
+        if (text === "") return undefined;
+        const { turnItems } = yield* projectionStore.getThreadRecords(
+          projection.thread.id,
+          ["turnItems"],
+          { turnItemTypes: ["compaction"], turnItemStatuses: ["completed"] },
+        );
+        const reason =
+          threadBackboneReason({
+            attemptId: attempt.id,
+            attempts: projection.attempts,
+            providerTurns,
+            providerThread: { ...targetThread, id: providerThread.id },
+            sessionWasLive,
+            compactions: turnItems,
+          }) ?? pendingBackbones.get(projection.thread.id);
+        if (reason === undefined) return undefined;
+        if (slashCommand) {
+          pendingBackbones.set(projection.thread.id, reason);
+          return undefined;
+        }
+        return { text, reason };
+      });
+      const loadedBackbone = yield* backboneForThread(loadedProviderThread);
       const sideChatHandoffForThread = (targetThread: OrchestrationV2ProviderThread) => {
         if (run.freshContext === true) return undefined;
         if (sideChatHandoff !== undefined) return sideChatHandoff;
@@ -2916,6 +2957,7 @@ export const layer: Layer.Layer<
         retryHandoff.attachments.length > 0 ||
         sideChatHandoffForThread(loadedProviderThread) !== undefined ||
         turnContext !== "" ||
+        loadedBackbone !== undefined ||
         noteContinuation;
       // Pending context turns the resume into a prompted turn, which needs no native resume.
       if (
@@ -3213,7 +3255,16 @@ export const layer: Layer.Layer<
             ),
             ...(pendingSideChatHandoff === undefined ? [] : [pendingSideChatHandoff]),
           ];
-          const context = [delivery.context, sideChatContext, turnContext]
+          // A turn recovered in a fresh native session needs the note even if the first load did not.
+          const backbone = compact ? undefined : yield* backboneForThread(targetThread);
+          const baseContext = [delivery.context, sideChatContext, turnContext]
+            .filter((part) => part !== "")
+            .join("\n\n");
+          const backboneFits =
+            backbone !== undefined &&
+            baseContext.length + backbone.text.length + userText.length <
+              PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 1_000;
+          const context = [baseContext, backboneFits ? backbone.text : ""]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -3277,6 +3328,20 @@ export const layer: Layer.Layer<
                 : Effect.void,
             ),
           );
+          if (backbone !== undefined) {
+            if (backboneFits) pendingBackbones.delete(projection.thread.id);
+            else pendingBackbones.set(projection.thread.id, backbone.reason);
+            yield* Effect.logInfo(
+              backboneFits ? "Thread backbone attached" : "Thread backbone skipped: input too long",
+              {
+                threadId: projection.thread.id,
+                runId: run.id,
+                driver: session.driver,
+                reason: backbone.reason,
+                chars: backbone.text.length,
+              },
+            );
+          }
           // Serialize acceptance writes against dropped-terminal restoration so neither overwrites the other.
           yield* inlineDeliveryLock.withPermits(1)(
             Effect.gen(function* () {
