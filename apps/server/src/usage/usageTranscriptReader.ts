@@ -94,14 +94,25 @@ export async function listTranscriptFiles(
   const fileName = options?.fileName;
   let failedPaths = 0;
   const limitText = process.env.T3_USAGE_MAX_TRANSCRIPT_PATHS ?? "50000";
-  const maxPaths = Number(limitText);
-  if (!/^[1-9]\d*$/.test(limitText) || !Number.isSafeInteger(maxPaths) || maxPaths > 1_000_000) {
-    throw new Error("T3_USAGE_MAX_TRANSCRIPT_PATHS must be an integer between 1 and 1000000");
-  }
+  const configuredMaxPaths = Number(limitText);
+  const maxPaths =
+    /^[1-9]\d*$/.test(limitText) &&
+    Number.isSafeInteger(configuredMaxPaths) &&
+    configuredMaxPaths <= 1_000_000
+      ? configuredMaxPaths
+      : 50_000;
   let pathCount = 0;
+  let truncated = false;
   const countPath = () => {
-    if (++pathCount > maxPaths)
-      throw new Error(`Transcript scan exceeded the ${maxPaths} path limit`);
+    if (pathCount < maxPaths) {
+      pathCount += 1;
+      return true;
+    }
+    if (!truncated) {
+      truncated = true;
+      failedPaths += 1;
+    }
+    return false;
   };
   const isMissing = (error: unknown) =>
     error instanceof Error && "code" in error && error.code === "ENOENT";
@@ -111,7 +122,7 @@ export async function listTranscriptFiles(
     realDir: string,
   ): Promise<{ readonly files: readonly string[]; readonly links: readonly string[] }> => {
     if (walkedDirs.has(realDir)) return { files: [], links: [] };
-    countPath();
+    if (!countPath()) return { files: [], links: [] };
     walkedDirs.add(realDir);
     let entries;
     try {
@@ -123,6 +134,7 @@ export async function listTranscriptFiles(
     const files: string[] = [];
     const links: string[] = [];
     for (const entry of entries) {
+      if (truncated) break;
       const child = NodePath.join(dir, entry.name);
       if (entry.isDirectory()) {
         const nested = await walk(child, NodePath.join(realDir, entry.name));
@@ -133,13 +145,11 @@ export async function listTranscriptFiles(
           ? entry.name === fileName
           : entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst")
       ) {
-        countPath();
-        files.push(child);
+        if (countPath()) files.push(child);
       } else if (entry.isSymbolicLink()) {
         try {
           if ((await statFile(child)).isDirectory()) {
-            countPath();
-            links.push(child);
+            if (countPath()) links.push(child);
           }
         } catch (error) {
           if (!isMissing(error)) failedPaths += 1;
@@ -152,7 +162,7 @@ export async function listTranscriptFiles(
   // of a directory gets read, and the resulting file order, stay the same from scan to scan.
   const candidates: string[] = [];
   const pending = [...roots];
-  for (let index = 0; index < pending.length; index += 1) {
+  for (let index = 0; index < pending.length && !truncated; index += 1) {
     const dir = pending[index]!;
     let realDir: string;
     try {
