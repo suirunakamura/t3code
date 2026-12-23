@@ -48,12 +48,31 @@ const isThreadReference = (column: string) =>
 
 type ThreadTable = {
   readonly table: string;
+  /** Columns that name a thread; used to link threads that reference each other. */
   readonly references: ReadonlyArray<string>;
+  /** Predicate selecting this table's rows that belong to the selected threads (and runs). */
+  readonly filter: string;
+  /** The workflow engine's run id column, when the table is keyed by it. */
+  readonly runKeyed: boolean;
 };
 
-const readThreadTables = Effect.fn("DatabaseArchive.readThreadTables")(function* (
-  sql: SqlClient.SqlClient,
-) {
+type TablePlan = {
+  readonly tables: ReadonlyArray<ThreadTable>;
+  /** Tables with a workflow `run_id` and a thread column; they link runs to threads. */
+  readonly runThreadLinks: ReadonlyArray<{ readonly table: string; readonly thread: string }>;
+  readonly hasParentRun: boolean;
+  /** Tables with a `run_id` that this tool does not know how to move; they block their runs. */
+  readonly unknownRunTables: ReadonlyArray<string>;
+};
+
+const SELECTED_RUNS = "temp._archive_selected_runs";
+// Neutral graph nodes for workflow runs and blockers; thread ids never start with a NUL.
+const RUN_PREFIX = "\u0000run:";
+const JOURNAL_PREFIX = "\u0000unmovable:";
+
+const isWorkflowTable = (name: string) => name.startsWith("workflow_");
+
+const readTables = Effect.fn("DatabaseArchive.readTables")(function* (sql: SqlClient.SqlClient) {
   const columns = yield* sql<{ readonly tbl: string; readonly col: string }>`
     SELECT m.name AS tbl, p.name AS col
     FROM sqlite_master AS m, pragma_table_info(m.name) AS p
@@ -63,19 +82,60 @@ const readThreadTables = Effect.fn("DatabaseArchive.readThreadTables")(function*
     ORDER BY m.name, p.cid
   `;
   const byTable = new Map<string, string[]>();
-  for (const { tbl, col } of columns) {
-    if (!isThreadReference(col)) continue;
-    byTable.set(tbl, [...(byTable.get(tbl) ?? []), col]);
+  for (const { tbl, col } of columns) byTable.set(tbl, [...(byTable.get(tbl) ?? []), col]);
+  const inSelectedThreads = (column: string) =>
+    `${quote(column)} IN (SELECT thread_id FROM ${SELECTED})`;
+  const tables: ThreadTable[] = [];
+  const runThreadLinks: { table: string; thread: string }[] = [];
+  const unknownRunTables: string[] = [];
+  for (const [table, cols] of byTable) {
+    const references = cols.filter(isThreadReference);
+    if (table === "orchestration_events") {
+      // No thread_id column: a thread's events are its own stream.
+      if (cols.includes("aggregate_kind") && cols.includes("stream_id")) {
+        tables.push({
+          table,
+          references: [],
+          filter: `(aggregate_kind = 'thread' AND ${inSelectedThreads("stream_id")})`,
+          runKeyed: false,
+        });
+      }
+    } else if (isWorkflowTable(table) && cols.includes("run_id")) {
+      // Workflow tables are moved as whole runs: a run is archived only with every thread its
+      // steps touch, so no step, wait or preview is left without its run.
+      tables.push({
+        table,
+        references,
+        filter: `run_id IN (SELECT run_id FROM ${SELECTED_RUNS})`,
+        runKeyed: true,
+      });
+      for (const thread of references) runThreadLinks.push({ table, thread });
+    } else if (references.length > 0) {
+      tables.push({
+        table,
+        references,
+        filter: references.map(inSelectedThreads).join(" OR "),
+        runKeyed: false,
+      });
+    } else if (cols.includes("run_id") && !isWorkflowTable(table)) {
+      unknownRunTables.push(table);
+    }
   }
-  return [...byTable].map(([table, references]): ThreadTable => ({ table, references }));
+  // Delete parents last: workflow_run_result_previews cascades from workflow_runs.
+  tables.sort(
+    (a, b) =>
+      Number(a.table === "workflow_runs") - Number(b.table === "workflow_runs") ||
+      a.table.localeCompare(b.table),
+  );
+  return {
+    tables,
+    runThreadLinks,
+    hasParentRun: byTable.get("workflow_runs")?.includes("parent_run_id") ?? false,
+    unknownRunTables,
+  } satisfies TablePlan;
 });
 
-const rowFilter = (table: ThreadTable) =>
-  table.table === "orchestration_events"
-    ? `(aggregate_kind = 'thread' AND stream_id IN (SELECT thread_id FROM ${SELECTED}))`
-    : table.references
-        .map((column) => `${quote(column)} IN (SELECT thread_id FROM ${SELECTED})`)
-        .join(" OR ");
+const rowFilter = (table: ThreadTable) => table.filter;
 
 class Components {
   private readonly parent = new Map<string, string>();
@@ -117,7 +177,7 @@ const plan = Effect.fn("DatabaseArchive.plan")(function* (
   `;
   const candidateIds = new Set(candidates.map((row) => row.thread_id));
   const components = new Components();
-  const tables = yield* readThreadTables(sql);
+  const { tables, runThreadLinks, hasParentRun, unknownRunTables } = yield* readTables(sql);
   for (const { table, references } of tables) {
     const owner = references.includes("thread_id") ? "thread_id" : references[0];
     if (owner === undefined) continue;
@@ -147,11 +207,49 @@ const plan = Effect.fn("DatabaseArchive.plan")(function* (
   `;
   for (const { a, b } of anchorEdges) components.union(a, b);
 
+  // Workflow runs: a run ties together every thread its steps use, and a child run ties to its
+  // parent. A run id seen in a table this tool cannot move ties the run to a blocker.
+  const runNodes = new Set<string>();
+  const link = (a: string, b: string) => {
+    runNodes.add(a);
+    components.union(a, b);
+  };
+  const extraNodes = new Set<string>();
+  for (const { table, thread } of runThreadLinks) {
+    const rows = yield* sql.unsafe<{ readonly run_id: string; readonly id: string }>(
+      `SELECT DISTINCT run_id, ${quote(thread)} AS id FROM ${quote(table)}
+       WHERE run_id IS NOT NULL AND ${quote(thread)} IS NOT NULL`,
+    );
+    for (const { run_id, id } of rows) {
+      link(RUN_PREFIX + run_id, id);
+      extraNodes.add(id);
+    }
+  }
+  if (hasParentRun) {
+    const rows = yield* sql<{ readonly run_id: string; readonly parent: string }>`
+      SELECT run_id, parent_run_id AS parent FROM workflow_runs WHERE parent_run_id IS NOT NULL
+    `;
+    for (const { run_id, parent } of rows) {
+      link(RUN_PREFIX + run_id, RUN_PREFIX + parent);
+      runNodes.add(RUN_PREFIX + parent);
+    }
+  }
+  const hasWorkflowRuns = tables.some((table) => table.table === "workflow_runs");
+  for (const table of hasWorkflowRuns ? unknownRunTables : []) {
+    const rows = yield* sql.unsafe<{ readonly run_id: string }>(
+      `SELECT DISTINCT run_id FROM ${quote(table)} WHERE run_id IN (SELECT run_id FROM workflow_runs)`,
+    );
+    for (const { run_id } of rows) {
+      link(RUN_PREFIX + run_id, JOURNAL_PREFIX + table);
+      extraNodes.add(JOURNAL_PREFIX + table);
+    }
+  }
+
   // Any member of a group that is not a candidate (retained, deleted, unknown, or a non-thread
   // stream) keeps the whole group.
   const blockedRoots = new Set<string>();
   const members = new Map<string, string[]>();
-  const nodes = new Set<string>([...candidateIds]);
+  const nodes = new Set<string>([...candidateIds, ...extraNodes]);
   for (const { a, b } of anchorEdges) (nodes.add(a), nodes.add(b));
   for (const { table, references } of tables) {
     const owner = references.includes("thread_id") ? "thread_id" : references[0];
@@ -164,6 +262,7 @@ const plan = Effect.fn("DatabaseArchive.plan")(function* (
     }
   }
   for (const node of nodes) {
+    if (runNodes.has(node)) continue;
     const root = components.find(node);
     members.set(root, [...(members.get(root) ?? []), node]);
     if (!candidateIds.has(node)) blockedRoots.add(root);
@@ -182,8 +281,13 @@ const plan = Effect.fn("DatabaseArchive.plan")(function* (
       reason: `references ${blocker ?? "a thread"}, which is not eligible`,
     });
   }
+  const selectedRoots = new Set(selected.map((threadId) => components.find(threadId)));
+  const selectedRuns = [...runNodes]
+    .filter((node) => selectedRoots.has(components.find(node)))
+    .map((node) => node.slice(RUN_PREFIX.length));
   return {
     candidateThreadIds: [...candidateIds],
+    selectedRuns,
     selected: selected.sort(),
     excluded: excluded.sort((x, y) => x.threadId.localeCompare(y.threadId)),
     tables,
@@ -219,10 +323,15 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
   const cutoff = new Date(options.nowMillis - options.olderThanDays * 86_400_000).toISOString();
   yield* sql`CREATE TEMP TABLE IF NOT EXISTS _archive_selected_threads (thread_id TEXT PRIMARY KEY)`;
   yield* sql.unsafe(`DELETE FROM ${SELECTED}`);
+  yield* sql`CREATE TEMP TABLE IF NOT EXISTS _archive_selected_runs (run_id TEXT PRIMARY KEY)`;
+  yield* sql.unsafe(`DELETE FROM ${SELECTED_RUNS}`);
   return yield* Effect.gen(function* () {
     const result = yield* plan(sql, cutoff);
     for (const threadId of result.selected) {
       yield* sql.unsafe(`INSERT INTO ${SELECTED} (thread_id) VALUES (?)`, [threadId]);
+    }
+    for (const runId of result.selectedRuns) {
+      yield* sql.unsafe(`INSERT OR IGNORE INTO ${SELECTED_RUNS} (run_id) VALUES (?)`, [runId]);
     }
     const counts: { table: ThreadTable; rows: number }[] = [];
     for (const table of result.tables) {
@@ -280,7 +389,14 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
           return yield* fail("The archive failed PRAGMA integrity_check.");
         }
         return true;
-      }).pipe(Effect.ensuring(sql`DETACH DATABASE archive`.pipe(Effect.ignore)));
+      }).pipe(
+        // Best-effort detach while unwinding a failure; the clean path detaches strictly below.
+        Effect.onError(() => sql`DETACH DATABASE archive`.pipe(Effect.ignore)),
+      );
+      // A detach that fails means the archive file may not be fully released: do not publish.
+      yield* sql`DETACH DATABASE archive`.pipe(
+        Effect.mapError((cause) => fail(`Could not detach the archive before publishing: ${String(cause)}`)),
+      );
       // link(2) refuses an existing destination, so a racing writer is never overwritten.
       yield* Effect.tryPromise({
         try: () => NodeFSP.link(staging, options.archivePath),
@@ -292,7 +408,8 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
     if (!published) return yield* fail("The archive was not published.");
 
     // Only after the archive is in place and verified.
-    yield* sql.withTransaction(
+    yield* sql
+      .withTransaction(
       Effect.gen(function* () {
         yield* sql`PRAGMA defer_foreign_keys = ON`;
         for (const { table, rows } of counts) {
@@ -303,9 +420,25 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
           }
         }
       }),
-    );
+      )
+      .pipe(
+        Effect.mapError(
+          (cause) =>
+            new DatabaseArchiveError({
+              path: options.archivePath,
+              reason: `Deleting from the source database failed and was rolled back (${
+                cause instanceof DatabaseArchiveError ? cause.reason : String(cause)
+              }). The verified archive file ${options.archivePath} remains published; the source still holds every row. Use another --archive-path or remove that file before retrying.`,
+            }),
+        ),
+      );
     yield* rebuildMessageSearch(sql);
     yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
     return report(true);
-  }).pipe(Effect.ensuring(sql.unsafe(`DROP TABLE IF EXISTS ${SELECTED}`).pipe(Effect.ignore)));
+  }).pipe(Effect.ensuring(
+    Effect.all([
+      sql.unsafe(`DROP TABLE IF EXISTS ${SELECTED}`).pipe(Effect.ignore),
+      sql.unsafe(`DROP TABLE IF EXISTS ${SELECTED_RUNS}`).pipe(Effect.ignore),
+    ]),
+  ));
 });
