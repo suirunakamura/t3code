@@ -1476,7 +1476,7 @@ export const make = Effect.gen(function* () {
         ) s
         CROSS JOIN workflow_runs r ON r.run_id = s.run_id
         WHERE r.status = 'cancelled'
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
     }),
     // CROSS JOIN keeps the few open waits outside: SQLite would otherwise read every run.
     untold: sql<RunRow>`

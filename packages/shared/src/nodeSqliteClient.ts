@@ -65,10 +65,9 @@ const overlayCompiler = (
   compile: (statement, withoutTransform) => {
     const [sql, params] = base.compile(statement, withoutTransform);
     return [
-      sql.replace(INDEXED_BY, "").replace(
-        THREADS_REF,
-        state.archiveHasThreads ? THREADS_OVERLAY : THREADS_LIVE_ONLY,
-      ),
+      sql
+        .replace(INDEXED_BY, "")
+        .replace(THREADS_REF, state.archiveHasThreads ? THREADS_OVERLAY : THREADS_LIVE_ONLY),
       params,
     ] as const;
   },
@@ -89,6 +88,8 @@ export const readOnly = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect
 interface Acquired {
   readonly connection: "writer" | "reader";
   readonly lockWaitMs: number;
+  /** Who held every reader slot when this read had to queue. */
+  readonly readerHolders?: ReadonlyArray<string> | undefined;
 }
 
 interface ConnectionOwner {
@@ -119,6 +120,9 @@ const annotateAcquired = (
   if (span?._tag !== "Span" || acquired === undefined) return;
   span.attribute("db.connection", acquired.connection);
   span.attribute("db.lock_wait_ms", acquired.lockWaitMs);
+  if (acquired.readerHolders !== undefined) {
+    span.attribute("db.reader_owners_at_start", acquired.readerHolders.join(","));
+  }
   if (ownerAtWaitStart !== undefined) {
     span.attribute("db.lock_owner_at_start.fiber_id", ownerAtWaitStart.fiberId);
     span.attribute("db.lock_owner_at_start.name", ownerAtWaitStart.name);
@@ -234,6 +238,7 @@ const NOT_WAL = "ERR_SQLITE_NOT_WAL";
 // incremental_vacuum yields one zero-column row per freed page. run() stops at the first.
 // Only drain small batches: zero and overflowing counts can vacuum the entire free list.
 const incrementalVacuum = /^\s*PRAGMA\s+incremental_vacuum\s*\(\s*[1-9]\d{0,3}\s*\)/i;
+const transactionControl = /^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
 
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
@@ -290,6 +295,14 @@ parentPort.on("message", (request) => {
     return;
   }
   const { id, values, raw, safeIntegers, received, savepoints, batch } = request;
+  const receivedAt = performance.now();
+  // Time blocked on the receiver is not SQLite time.
+  let blockedMs = 0;
+  const awaitReceipt = () => {
+    const since = performance.now();
+    Atomics.wait(received, 0, 0);
+    blockedMs += performance.now() - since;
+  };
   let sql = request.sql;
   let operation = "open";
   let iterator;
@@ -338,7 +351,7 @@ parentPort.on("message", (request) => {
         }
         if (rows.length > 0 && (rows.length >= 16384 || bytes + rowBytes > 8 * 1024 * 1024)) {
           // Build the next batch during receipt, but allow only one unacknowledged message.
-          if (pendingBatch) Atomics.wait(received, 0, 0);
+          if (pendingBatch) awaitReceipt();
           if (canceled()) break;
           Atomics.store(received, 0, 0);
           parentPort.postMessage({ id, rows, more: true });
@@ -352,13 +365,14 @@ parentPort.on("message", (request) => {
       }
       counts?.push(count);
     }
-    if (pendingBatch) Atomics.wait(received, 0, 0);
+    if (pendingBatch) awaitReceipt();
     if (atomic) {
       db.exec("COMMIT");
       atomic = false;
     }
-    if (counts) parentPort.postMessage({ id, rows, counts });
-    else parentPort.postMessage({ id, rows: canceled() ? [] : rows });
+    const ms = performance.now() - receivedAt - blockedMs;
+    if (counts) parentPort.postMessage({ id, rows, counts, ms });
+    else parentPort.postMessage({ id, rows: canceled() ? [] : rows, ms });
   } catch (error) {
     // A step that throws leaves its statement active; an active write blocks every later COMMIT.
     try {
@@ -379,7 +393,11 @@ parentPort.on("message", (request) => {
     }
     // A failed iterator can report its previous SQLite error when the statement is reused.
     statements.delete(sql);
-    parentPort.postMessage({ id, error: { operation, ...describe(error) } });
+    parentPort.postMessage({
+      id,
+      error: { operation, ...describe(error) },
+      ms: performance.now() - receivedAt - blockedMs,
+    });
   }
 });
 `;
@@ -446,10 +464,12 @@ type WorkerReply =
       readonly rows: ReadonlyArray<any>;
       readonly more?: boolean;
       readonly counts?: ReadonlyArray<number>;
+      readonly ms?: number;
     }
   | {
       readonly id: number;
       readonly error: WorkerFailure & { readonly operation: "open" | "prepare" | "execute" };
+      readonly ms?: number;
     };
 
 const workerFailureMessages = {
@@ -584,8 +604,15 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             : Effect.fail(failedWith({ message: stoppedMessage }, "execute"));
         }
         const safeIntegers = Boolean(Context.get(fiber.context, Client.SafeIntegers));
+        // Transaction controls run without their own span as parent, so their time would
+        // land on the caller's span.
+        const span =
+          "sql" in input && transactionControl.test(input.sql)
+            ? undefined
+            : Context.getOrUndefined(fiber.context, Tracer.ParentSpan);
         const reply = Effect.callback<ReadonlyArray<any>, SqlError>((resume) => {
           const id = nextRequestId++;
+          const postedAt = performance.now();
           // A late batch acknowledgment in slot 0 must not clear the cancellation flag in slot 1.
           const received = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
           pending.set(id, {
@@ -593,6 +620,13 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             received,
             rows: [],
             resume: (reply) => {
+              // exec is SQLite time on the worker; the rest of the round trip is queueing,
+              // transfer and event loop delay.
+              // An interrupted statement can get its reply after its span has ended.
+              if (span?._tag === "Span" && span.status._tag !== "Ended" && reply.ms !== undefined) {
+                span.attribute("db.worker_exec_ms", reply.ms);
+                span.attribute("db.worker_round_trip_ms", performance.now() - postedAt);
+              }
               if ("error" in reply)
                 return resume(Effect.fail(failedWith(reply.error, reply.error.operation)));
               if (!reply.counts) return resume(Effect.succeed(reply.rows));
@@ -1202,6 +1236,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
               acquire,
               lock,
               claimed: false,
+              owner: undefined as ConnectionOwner | undefined,
             }),
           ),
         )
@@ -1213,6 +1248,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
     readonly name: Acquired["connection"];
     readonly lock: Semaphore.Semaphore;
     readonly connection: Connection;
+    readonly readerHolders?: ReadonlyArray<string> | undefined;
   }
   const writer = Effect.map(writerConnection, (connection): Target => ({
     name: "writer",
@@ -1230,15 +1266,20 @@ const make = Effect.fn("makeWithDatabase")(function* (
       if (readers.length === 0 || readerPool.unavailable || !Context.get(fiber.context, ReadOnly)) {
         return writer;
       }
+      const readerHolders = readers.every((slot) => slot.claimed)
+        ? readers.map((slot) => slot.owner?.name ?? "unknown")
+        : undefined;
       const claim = Effect.andThen(
         restore(readerAdmission.take(1)),
         Effect.suspend(() => {
           // Holding a permit leaves a slot idle; the lowest wins, so idle slots never start a worker.
           const reader = readers.find((slot) => !slot.claimed)!;
           reader.claimed = true;
+          reader.owner = connectionOwner(fiber);
           const release = Effect.andThen(
             Effect.sync(() => {
               reader.claimed = false;
+              reader.owner = undefined;
             }),
             readerAdmission.release(1),
           );
@@ -1258,19 +1299,26 @@ const make = Effect.fn("makeWithDatabase")(function* (
                     name: "reader",
                     lock: reader.lock,
                     connection: readerConnection,
+                    readerHolders,
                   }),
           ),
       );
     });
 
   const acquired = (
-    target: { readonly name: Acquired["connection"] },
+    target: Pick<Target, "name" | "readerHolders">,
     clock: Clock.Clock,
     start: bigint,
   ): Acquired => ({
     connection: target.name,
     lockWaitMs: Number((clock.monotonicTimeNanosUnsafe() - start) / 1000n) / 1000,
+    readerHolders: target.readerHolders,
   });
+
+  const annotateHeld = (span: Tracer.AnySpan | undefined, clock: Clock.Clock, since: bigint) => {
+    if (span?._tag !== "Span") return;
+    span.attribute("db.hold_ms", Number((clock.monotonicTimeNanosUnsafe() - since) / 1000n) / 1000);
+  };
 
   const borrower: Borrower = (use) =>
     Effect.uninterruptibleMask((restore) => {
@@ -1304,7 +1352,12 @@ const make = Effect.fn("makeWithDatabase")(function* (
         ) {
           annotateAcquired(fiber, acquired(target, clock, start), ownerAtWaitStart);
         }
-        return use(target.connection);
+        const span = Context.getOrUndefined(fiber.context, Tracer.ParentSpan);
+        const heldSince = clock.monotonicTimeNanosUnsafe();
+        return Effect.ensuring(
+          use(target.connection),
+          Effect.sync(() => annotateHeld(span, clock, heldSince)),
+        );
       });
       const useOwnedConnection =
         target.name === "writer"
@@ -1331,7 +1384,9 @@ const make = Effect.fn("makeWithDatabase")(function* (
         const clock = fiber.getRef(Clock.Clock);
         const ownerAtWaitStart = target.name === "writer" ? activeWriter : undefined;
         const owner = target.name === "writer" ? connectionOwner(fiber) : undefined;
+        const span = Context.getOrUndefined(fiber.context, Tracer.ParentSpan);
         const acquire = Effect.tap(restore(target.lock.take(1)), () => {
+          const heldSince = clock.monotonicTimeNanosUnsafe();
           if (target.name === "writer") activeWriter = owner;
           if (pending !== undefined) {
             pending.acquired = acquired(target, clock, start);
@@ -1341,6 +1396,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
             scope,
             Effect.sync(() => {
               if (target.name === "writer" && activeWriter === owner) activeWriter = undefined;
+              annotateHeld(span, clock, heldSince);
             }).pipe(Effect.andThen(target.lock.release(1))),
           );
         });
