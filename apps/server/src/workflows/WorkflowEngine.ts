@@ -246,13 +246,37 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     if (remaining <= 0) resuming.delete(runId);
     else resuming.set(runId, remaining);
   };
+  // A definition can still be in byTag after its cluster entity has gone away.
+  // Match only this run's registration defect, never interruption or a store failure.
+  const isolateRegistration = (runId: string, work: Effect.Effect<void>) =>
+    work.pipe(
+      Effect.catchCause((cause) =>
+        Effect.gen(function* () {
+          const error = Cause.squash(cause);
+          if (Cause.hasInterrupts(cause) || !(error instanceof Error)) {
+            return yield* Effect.failCause(cause);
+          }
+          const row = yield* store.run(runId);
+          if (!row || error.message !== `Entity type 'Workflow/${row.engine_tag}' not registered`) {
+            return yield* Effect.failCause(cause);
+          }
+          if (row.ended_at !== null) return;
+          yield* store.runPaused(
+            runId,
+            `${error.message}. Restore the definition and resume.`,
+            true,
+          );
+        }),
+      ),
+    );
+
   // The engine would replay a paused run for the wake and run its failed step again unasked. The
   // claim keeps the value, and the resume sends it.
   const wake = Effect.fnUntraced(function* (wait: WorkflowStore.WaitRow, value: typeof Woke.Type) {
     if (resuming.has(wait.run_id) || (yield* store.run(wait.run_id))?.status === "paused") return;
     // Resumed, but held back until it has its places again: the resume sends the wake.
     if (yield* store.placesReturning(wait.run_id)) return;
-    yield* send(wait, value);
+    yield* isolateRegistration(wait.run_id, send(wait, value));
   });
 
   const wakeClaimed = Effect.fnUntraced(function* (runId: string) {
@@ -872,7 +896,14 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const reconcile = Effect.fn("WorkflowEngine.reconcile")(function* (row: WorkflowStore.RunRow) {
     if (resuming.has(row.run_id)) return;
     const engine = byTag.get(row.engine_tag);
-    if (engine === undefined) return;
+    if (engine === undefined) {
+      yield* store.runPaused(
+        row.run_id,
+        `Workflow ${row.engine_tag} is not registered. Restore the definition and resume.`,
+        true,
+      );
+      return;
+    }
     // Resumed already, and held back until it has its places again or its engine is resumed.
     if (yield* store.placesPending(row.run_id)) return;
     const result = yield* withEngine(engine.poll(row.run_id));
@@ -1027,12 +1058,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       for (const row of yield* store.everyRun(status)) {
         possiblyEnded.delete(row.run_id);
         if (status !== "paused") {
-          yield* reconcile(row);
+          yield* isolateRegistration(row.run_id, reconcile(row));
           continue;
         }
         const due = resumesAt(row);
         if (due === undefined || DateTime.isLessThan(at, due)) continue;
-        yield* Effect.ignore(resumeRun(row.run_id, row));
+        yield* isolateRegistration(row.run_id, Effect.ignore(resumeRun(row.run_id, row)));
       }
     }
     // A run can move between statuses during these reads, so confirm it has ended.
@@ -1456,7 +1487,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           Effect.gen(function* () {
             if (row.ended_at === null || cancelling.has(row.run_id)) return;
             const engine = byTag.get(row.engine_tag);
-            if (engine !== undefined) yield* withEngine(engine.interrupt(row.run_id));
+            if (engine !== undefined)
+              yield* isolateRegistration(row.run_id, withEngine(engine.interrupt(row.run_id)));
             yield* stopSteps(row.run_id);
           }),
         { discard: true, concurrency: STOP_CONCURRENCY },
@@ -1481,7 +1513,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const endedNow = yield* Effect.uninterruptible(
         Effect.gen(function* () {
           if (!(yield* store.runEnded(runId, "cancelled", reason ?? null, null))) return false;
-          if (engine !== undefined) yield* withEngine(engine.interrupt(runId));
+          if (engine !== undefined)
+            yield* isolateRegistration(runId, withEngine(engine.interrupt(runId)));
           yield* ended(runId);
           yield* placesFreed;
           return true;
