@@ -80,7 +80,7 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       // CLI and server write from separate processes; wait rather than fail with SQLITE_BUSY.
-      yield* sql`PRAGMA busy_timeout = 5000;`;
+      yield* sql`PRAGMA busy_timeout = 15000;`;
       const { latest } = yield* checkMigrations();
       yield* sql`PRAGMA foreign_keys = ON;`;
       // Existing databases need doctor's offline VACUUM to add pointer maps for this mode.

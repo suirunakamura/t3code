@@ -320,9 +320,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             ),
       ),
       Effect.ensuring(Effect.sync(() => watchingTurns.delete(id))),
+      Effect.interruptible,
       Effect.forkIn(scope),
     );
-  });
+  }, Effect.uninterruptible);
   const watchTurn = Effect.fn("WorkflowEngine.watchTurn")(function* (runId: string, name: string) {
     const wait = yield* store.waitAt({ runId, wait: name });
     if (wait !== undefined) yield* seeTurn(wait);
@@ -698,16 +699,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   }).pipe(openedPoll.withPermits(1), Effect.withSpan("Workflows.fireOpened"));
 
   const noChecksSince = new Map<string, number>();
+  const recoverTurnWatches = Effect.gen(function* () {
+    for (const wait of yield* store.agentWatches) yield* seeTurn(wait);
+  });
+
   /** End each wait on a pull request that has got where the wait wanted it. */
   const fireWatches = Effect.gen(function* () {
     const now = DateTime.toEpochMillis(yield* DateTime.now);
     for (const wait of yield* store.watches) {
       const watched = WorkflowStore.jsonValue(wait.watch_json ?? "null");
-      // An agent's turn is watched by a fiber of its own, started again here after a reload.
-      if (typeof watched === "object" && watched !== null && "agent" in watched) {
-        yield* seeTurn(wait);
-        continue;
-      }
       const id = `watch:${wait.run_id}/${wait.name}`;
       const last = lookedAt.get(id);
       if (last !== undefined && now - last < Duration.toMillis(LOOK_EVERY)) continue;
@@ -1028,8 +1028,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     for (const child of yield* store.untold) yield* ended(child.run_id);
     yield* store.mailExpire;
     yield* fireSchedules;
-    yield* fireOpened;
-    yield* fireWatches;
+    yield* recoverTurnWatches;
     const at = yield* DateTime.now;
     // A run with a step still going is ended by its cancel, which waits for that step.
     for (const row of yield* store.runsToEnd(END_STEP, END_TRIES, endTags)) {
@@ -1549,7 +1548,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       Effect.forkScoped,
     );
   // Definition-dependent work needs loaded workflows. Pending stops only need the store.
-  if (registered.length > 0) yield* repeatSweep(sweep, SWEEP_EVERY);
+  // A slow forge must not delay restoring or delivering durable wakes.
+  const pollForge = Effect.all([fireOpened, fireWatches], { concurrency: 2, discard: true });
+  if (registered.length > 0) {
+    yield* repeatSweep(sweep, SWEEP_EVERY);
+    yield* repeatSweep(pollForge, SWEEP_EVERY);
+  }
   yield* repeatSweep(recoverCancels, STOP_RETRY_EVERY);
 
   // Steps were registered before this engine existed; now they can reach it.
@@ -1730,7 +1734,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       yield* keyValues.delete(key);
     }),
     watch,
-    sweep: Effect.all([sweep, recoverCancels], { concurrency: 2, discard: true }),
+    sweep: Effect.all([sweep, recoverCancels, pollForge], { concurrency: 3, discard: true }),
   });
 });
 

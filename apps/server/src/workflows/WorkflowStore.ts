@@ -438,6 +438,7 @@ export class WorkflowStore extends Context.Service<
     readonly waitingOnPerson: Effect.Effect<{ readonly runs: number; readonly questions: number }>;
     /** Open waits the engine ends by looking at something. */
     readonly watches: Effect.Effect<ReadonlyArray<WaitRow>>;
+    readonly agentWatches: Effect.Effect<ReadonlyArray<WaitRow>>;
     /** The thread of each run's latest agent step, for the runs that have had one. */
     readonly latestThreads: (
       runIds: ReadonlyArray<string>,
@@ -1688,7 +1689,15 @@ export const make = Effect.gen(function* () {
     ),
     watches: sql<WaitRow>`
       SELECT ${waitColumns} FROM workflow_waits
-      WHERE watch_json IS NOT NULL AND signalled_at IS NULL ORDER BY opened_at
+      WHERE watch_json IS NOT NULL AND signalled_at IS NULL
+        AND json_type(watch_json, '$.pullRequest') IS NOT NULL
+      ORDER BY opened_at
+    `.pipe(Effect.orDie),
+    agentWatches: sql<WaitRow>`
+      SELECT ${waitColumns} FROM workflow_waits
+      WHERE watch_json IS NOT NULL AND signalled_at IS NULL
+        AND json_type(watch_json, '$.agent') IS NOT NULL
+      ORDER BY opened_at
     `.pipe(Effect.orDie),
     mailPut: Effect.fn("WorkflowStore.mailPut")(function* (mail) {
       yield* sql

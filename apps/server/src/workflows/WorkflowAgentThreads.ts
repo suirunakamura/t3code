@@ -45,6 +45,7 @@ import { withoutRoutineSpans } from "@t3tools/shared/observability";
 
 // A turn can run for hours. Each look is bounded so a wait that lost its event is asked again.
 const WAIT_SLICE = Duration.minutes(10);
+const WAIT_RECHECK_INTERVAL = Duration.seconds(15);
 const ISSUE_LINK_TIMEOUT = Duration.seconds(30);
 
 // A message refused before it was stored says why (such as its length), so the script can fix it.
@@ -283,6 +284,7 @@ const make = Effect.gen(function* () {
             threadId,
             runId: turn.turnId as RunId,
             timeoutMs: Duration.toMillis(WAIT_SLICE),
+            recheckEvery: WAIT_RECHECK_INTERVAL,
           })
           .pipe(Effect.mapError(failed("Could not wait for the turn")));
         let run = waited.run;
@@ -302,6 +304,7 @@ const make = Effect.gen(function* () {
               runId: run.id,
               untilOutput: true,
               timeoutMs: Duration.toMillis(quiet),
+              recheckEvery: WAIT_RECHECK_INTERVAL,
             })
             .pipe(Effect.mapError(failed("Could not wait for the turn's result")));
           if (owed.run === null) break;
@@ -313,6 +316,7 @@ const make = Effect.gen(function* () {
               projectId: shell.projectId,
               threadId,
               timeoutMs: Duration.toMillis(WAIT_SLICE),
+              recheckEvery: WAIT_RECHECK_INTERVAL,
             })
             .pipe(Effect.mapError(failed("Could not wait for the thread")));
           if (latest.run === null || latest.run.id === run.id) break;

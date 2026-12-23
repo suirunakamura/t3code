@@ -325,11 +325,12 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
             watchJson: watch,
             deadline: null,
           });
-          yield* run.watchTurn(at);
           return { ending: "watching" as const };
         }),
       );
       if (opened.ending !== "watching") return opened;
+      // The open activity may replay from its journal after the watcher was lost.
+      yield* run.watchTurn(at);
       const woke = yield* DurableDeferred.await(wake);
       const end = yield* Effect.orDie(decodeTurnEnd(woke.value));
       yield* Activity.make({ name: `${at}/close`, execute: run.store.waitClosed(run.runId, at) });

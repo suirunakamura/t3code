@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Option from "effect/Option";
@@ -25,6 +26,7 @@ import * as Option from "effect/Option";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as AuthSessions from "../persistence/AuthSessions.ts";
+import { forkParked } from "../serverActivation.ts";
 import type {
   ServerAuthInternalError,
   ServerAuthInvalidCredentialError,
@@ -604,6 +606,20 @@ const make = Effect.gen(function* () {
         ),
       );
   }
+
+  yield* forkParked(
+    Effect.gen(function* () {
+      const cutoff = DateTime.subtractDuration(yield* DateTime.now, Duration.days(1));
+      const connected = yield* Ref.get(connectedSessionsRef);
+      yield* authSessions.pruneInactive(cutoff, Array.from(connected.keys()));
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Failed to prune inactive auth sessions", { cause }),
+      ),
+      Effect.repeat(Schedule.spaced("1 minute")),
+      Effect.delay("1 minute"),
+    ),
+  );
 
   const emitUpsert = (clientSession: AuthClientSession) =>
     PubSub.publish(changesPubSub, {

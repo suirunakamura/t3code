@@ -694,7 +694,7 @@ const layerBase: Layer.Layer<
     // producer in the same event loop turn, delaying interactive commands.
     const writeProgress = Effect.fnUntraced(function* (write: ProgressWrite) {
       let group = waiting;
-      if (!group || group.writes.length >= 16 || group.length + write.payloadLength > 256 * 1024) {
+      if (!group || group.writes.length >= 8 || group.length + write.payloadLength > 128 * 1024) {
         group = { writes: [], length: 0, done: Deferred.makeUnsafe() };
         waiting = group;
       }

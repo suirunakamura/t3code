@@ -1,5 +1,6 @@
 import * as Context from "effect/Context";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -126,6 +127,10 @@ export class AuthSessionRepository extends Context.Service<
     readonly listActive: (
       input: ListActiveAuthSessionsInput,
     ) => Effect.Effect<ReadonlyArray<AuthSessionRecord>, AuthSessionRepositoryError>;
+    readonly pruneInactive: (
+      cutoff: DateTime.Utc,
+      connectedSessionIds: ReadonlyArray<AuthSessionId>,
+    ) => Effect.Effect<void, AuthSessionRepositoryError>;
     readonly revoke: (
       input: RevokeAuthSessionInput,
     ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
@@ -183,6 +188,9 @@ const AuthSessionRawDbRow = Schema.Struct({
 });
 
 const decodeAuthSessionDbRow = Schema.decodeUnknownEffect(AuthSessionDbRow);
+const encodeConnectedSessionIds = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.Array(AuthSessionId)),
+);
 
 function toAuthSessionRecord(row: typeof AuthSessionDbRow.Type): AuthSessionRecord {
   return {
@@ -586,12 +594,45 @@ export const make = Effect.gen(function* () {
       Effect.map((rows) => rows.map((row) => row.sessionId)),
     );
 
+  const pruneInactive: AuthSessionRepository["Service"]["pruneInactive"] = Effect.fn(
+    "AuthSessionRepository.pruneInactive",
+  )(function* (cutoff, connectedSessionIds) {
+    const before = DateTime.formatIso(cutoff);
+    const connectedIdsJson = yield* encodeConnectedSessionIds(connectedSessionIds).pipe(
+      Effect.mapError((cause) =>
+        PersistenceDecodeError.fromSchemaError("AuthSessionRepository.pruneInactive", cause),
+      ),
+    );
+    // Both ranges use the existing (revoked_at, expires_at, issued_at) index.
+    yield* sql`
+      DELETE FROM auth_sessions
+      WHERE session_id IN (
+        SELECT session_id FROM auth_sessions
+        WHERE revoked_at IS NOT NULL AND revoked_at <= ${before}
+        ORDER BY revoked_at
+        LIMIT 250
+      ) OR session_id IN (
+        SELECT session_id FROM auth_sessions
+        WHERE revoked_at IS NULL AND expires_at <= ${before}
+          AND session_id NOT IN (SELECT value FROM json_each(${connectedIdsJson}))
+        ORDER BY expires_at
+        LIMIT 250
+      )
+    `.pipe(
+      Effect.mapError(
+        (cause) =>
+          new PersistenceSqlError({ operation: "AuthSessionRepository.pruneInactive", cause }),
+      ),
+    );
+  });
+
   return {
     create,
     createReplacingActive,
     createIfAbsent,
     getById,
     listActive,
+    pruneInactive,
     revoke,
     extend,
     revokeAllExcept,
