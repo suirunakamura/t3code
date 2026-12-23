@@ -217,7 +217,7 @@ try {
     readOnly: workerData.readOnly,
     allowExtension: workerData.allowExtension,
   });
-  next.exec("PRAGMA busy_timeout = 5000;");
+  next.exec("PRAGMA busy_timeout = 15000;");
   // Reads the header, so a file that is not a database fails here rather than on first use.
   const mode = String(next.prepare("PRAGMA journal_mode").get().journal_mode).toLowerCase();
   // Without WAL a reader's shared lock blocks the writer's commits, so refuse.
@@ -820,7 +820,7 @@ let lastAttempt = 0;
 const check = (force) => {
   if (db === undefined) {
     db = new DatabaseSync(workerData.filename);
-    db.exec("PRAGMA busy_timeout = 5000;");
+    db.exec("PRAGMA busy_timeout = 15000;");
     // macOS requires F_FULLFSYNC to flush the drive cache.
     db.exec("PRAGMA checkpoint_fullfsync = ON;");
     frames = db.prepare("PRAGMA wal_checkpoint(NOOP)");

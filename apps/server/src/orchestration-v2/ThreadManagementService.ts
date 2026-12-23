@@ -203,6 +203,8 @@ export interface ThreadManagementWaitInput {
   readonly threadId: ThreadId;
   readonly runId?: RunId;
   readonly timeoutMs: number;
+  /** Recheck the projection in case a terminal event or continuation notification is missed. */
+  readonly recheckEvery?: Duration.Input;
   /**
    * Also wait until the thread's own delegated work settles: an ended run
    * still owes the thread's answer while a child, a background task or a
@@ -1493,7 +1495,7 @@ const make = Effect.gen(function* () {
 
     // A declined continuation records no event, so its effect settling wakes
     // the wait too.
-    const wait = Stream.merge(
+    const events = Stream.merge(
       Stream.mergeAll(
         (
           [
@@ -1529,6 +1531,11 @@ const make = Effect.gen(function* () {
       initial.pending
         ? Stream.fromEffect(orchestrator.awaitRestartContinuation(initial.run))
         : Stream.empty,
+    );
+    const wait = (
+      input.recheckEvery === undefined
+        ? events
+        : Stream.merge(events, Stream.tick(input.recheckEvery).pipe(Stream.drop(1)))
     ).pipe(
       Stream.mapEffect(() => readRuns.pipe(Effect.flatMap(evaluate))),
       Stream.filter((current) => current.settled),

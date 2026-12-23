@@ -13,9 +13,9 @@ import * as Stream from "effect/Stream";
 import { withoutParentSpan } from "../serverActivation.ts";
 import { estimateSerializedBytes } from "./LiveStreamBudget.ts";
 
-const MAX_EVENTS = 64;
-const MAX_BYTES = 1024 * 1024;
-// While another write waits, a shared transaction stops taking jobs after this long.
+const MAX_EVENTS = 16;
+const MAX_BYTES = 256 * 1024;
+// Yield the SQLite writer between snapshots once a shared transaction reaches this age.
 const MAX_HOLD_NANOS = 100_000_000n;
 // A stream waiting this long ranks like a main thread, so subagents cannot starve.
 const STARVATION_MILLIS = 30_000;
@@ -328,10 +328,11 @@ export const make = Effect.fn("ProviderCommitBatch.make")(function* (
           const startedAt = yield* Clock.monotonicTimeNanos;
           for (const { job, superseded } of units) {
             // A waiting command needs only its own thread's earlier snapshots.
+            if (taken > 0 && (yield* Clock.monotonicTimeNanos) - startedAt >= MAX_HOLD_NANOS)
+              return;
             if (taken > 0 && waitingWrites.size > 0) {
-              const elapsed = (yield* Clock.monotonicTimeNanos) - startedAt;
               for (const [jobs, priority] of waitingWrites) {
-                if (priority !== "command" && elapsed < MAX_HOLD_NANOS) continue;
+                if (priority !== "command") continue;
                 if (
                   !units.some(
                     (unit, index) =>

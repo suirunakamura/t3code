@@ -5,6 +5,7 @@ import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as ByteSize from "effect/ByteSize";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -4154,10 +4155,12 @@ export const make = Effect.gen(function* () {
 
   const checkedOutPullRequestKey = (branch: string) => `branch.${branch}.t3-pull-request`;
 
-  const branchPullRequest: GitManager["Service"]["branchPullRequest"] = Effect.fn(
-    "branchPullRequest",
-  )(function* ({ cwd, branch }, options) {
-    const cacheCwd = yield* normalizeStatusCacheKey(cwd);
+  type BranchPullRequestOptions = Parameters<GitManager["Service"]["branchPullRequest"]>[1];
+  const loadBranchPullRequest = Effect.fn("GitManager.loadBranchPullRequest")(function* (
+    cacheCwd: string,
+    branch: string,
+    options: BranchPullRequestOptions,
+  ) {
     const refresh = options?.refresh === true;
     const freshGitState = refresh || options?.freshGitState === true;
     const pullRequest = yield* lookupBranchPullRequest(cacheCwd, branch, {
@@ -4207,7 +4210,69 @@ export const make = Effect.gen(function* () {
       });
     }
     return confirmed;
-  }, withCleanupPermit);
+  });
+
+  class BranchPullRequestLookup extends Data.Class<{
+    readonly cwd: string;
+    readonly branch: string;
+    readonly epoch: number;
+    readonly background: boolean;
+    readonly refresh: boolean;
+    readonly retryFailure: boolean;
+    readonly freshGitState: boolean;
+    readonly includeHeadRepository: boolean;
+    readonly confirmTerminal: boolean;
+  }> {}
+
+  // The provider cache starts after local git has identified the branch. Share the
+  // whole lookup, including identity reads and the optional fork/terminal checks.
+  const branchPullRequestLookups = yield* Cache.makeWith(
+    (key: BranchPullRequestLookup) =>
+      loadBranchPullRequest(key.cwd, key.branch, key).pipe(
+        withCleanupPermit,
+        Effect.provideService(GitVcsDriver.BackgroundGitWork, key.background),
+        Effect.timeoutOrElse({
+          duration: "20 seconds",
+          orElse: () =>
+            Effect.fail(
+              new GitManagerError({
+                operation: "branchPullRequest",
+                cwd: key.cwd,
+                detail: `Pull request lookup for ${key.branch} timed out.`,
+              }),
+            ),
+        }),
+      ),
+    {
+      capacity: PR_LOOKUP_CACHE_CAPACITY,
+      timeToLive: (exit, key) =>
+        key.refresh || key.freshGitState || key.retryFailure
+          ? Duration.zero
+          : Exit.isSuccess(exit)
+            ? Duration.seconds(2)
+            : Duration.seconds(5),
+    },
+  );
+
+  const branchPullRequest: GitManager["Service"]["branchPullRequest"] = Effect.fn(
+    "branchPullRequest",
+  )(function* ({ cwd, branch }, options) {
+    const cacheCwd = yield* normalizeStatusCacheKey(cwd);
+    return yield* Cache.get(
+      branchPullRequestLookups,
+      new BranchPullRequestLookup({
+        cwd: cacheCwd,
+        branch,
+        epoch: prLookupEpoch(cacheCwd),
+        background: yield* GitVcsDriver.BackgroundGitWork,
+        refresh: options?.refresh === true,
+        retryFailure: options?.retryFailure === true,
+        freshGitState: options?.freshGitState === true,
+        includeHeadRepository: options?.includeHeadRepository === true,
+        confirmTerminal: options?.confirmTerminal !== false,
+      }),
+    );
+  });
 
   const checkedOutPullRequest: GitManager["Service"]["checkedOutPullRequest"] = Effect.fn(
     "checkedOutPullRequest",
