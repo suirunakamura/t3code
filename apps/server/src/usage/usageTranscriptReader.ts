@@ -53,7 +53,6 @@ const STREAMING_THRESHOLD_BYTES = 8 * 1024 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
 const NEWLINE = 0x0a;
 const STAT_CONCURRENCY = 32;
-const WALK_CONCURRENCY = 16;
 // Measured about 3x faster than the promise API's stat across 20,000 transcripts.
 const statFile = NodeUtil.promisify(NodeFS.stat);
 const CARRIAGE_RETURN = 0x0d;
@@ -94,58 +93,60 @@ export async function listTranscriptFiles(
 }> {
   const fileName = options?.fileName;
   let failedPaths = 0;
-  let reading = 0;
-  const waiting: Array<() => void> = [];
+  const limitText = process.env.T3_USAGE_MAX_TRANSCRIPT_PATHS ?? "50000";
+  const maxPaths = Number(limitText);
+  if (!/^[1-9]\d*$/.test(limitText) || !Number.isSafeInteger(maxPaths) || maxPaths > 1_000_000) {
+    throw new Error("T3_USAGE_MAX_TRANSCRIPT_PATHS must be an integer between 1 and 1000000");
+  }
+  let pathCount = 0;
+  const countPath = () => {
+    if (++pathCount > maxPaths)
+      throw new Error(`Transcript scan exceeded the ${maxPaths} path limit`);
+  };
   const isMissing = (error: unknown) =>
     error instanceof Error && "code" in error && error.code === "ENOENT";
-  // Real paths already walked, so a linked directory reached twice, or a link loop, is read once.
   const walkedDirs = new Set<string>();
-  // Sibling directories read together; each returns its own list so the result keeps readdir order.
   const walk = async (
     dir: string,
     realDir: string,
   ): Promise<{ readonly files: readonly string[]; readonly links: readonly string[] }> => {
     if (walkedDirs.has(realDir)) return { files: [], links: [] };
+    countPath();
     walkedDirs.add(realDir);
-    if (reading < WALK_CONCURRENCY) reading += 1;
-    else await new Promise<void>((resume) => waiting.push(resume));
     let entries;
     try {
       entries = await NodeFSP.readdir(dir, { withFileTypes: true });
     } catch {
       failedPaths += 1;
       return { files: [], links: [] };
-    } finally {
-      // A waiting directory takes over this slot, so the count only drops when none waits.
-      const next = waiting.shift();
-      if (next === undefined) reading -= 1;
-      else next();
     }
-    const found = await Promise.all(
-      entries.map(async (entry) => {
-        const child = NodePath.join(dir, entry.name);
-        if (entry.isDirectory()) return walk(child, NodePath.join(realDir, entry.name));
-        if (
-          fileName !== undefined
-            ? entry.name === fileName
-            : entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst")
-        ) {
-          return { files: [child], links: [] };
-        }
-        if (entry.isSymbolicLink()) {
-          try {
-            if ((await statFile(child)).isDirectory()) return { files: [], links: [child] };
-          } catch (error) {
-            if (!isMissing(error)) failedPaths += 1;
+    const files: string[] = [];
+    const links: string[] = [];
+    for (const entry of entries) {
+      const child = NodePath.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        const nested = await walk(child, NodePath.join(realDir, entry.name));
+        for (const file of nested.files) files.push(file);
+        for (const link of nested.links) links.push(link);
+      } else if (
+        fileName !== undefined
+          ? entry.name === fileName
+          : entry.name.endsWith(".jsonl") || entry.name.endsWith(".jsonl.zst")
+      ) {
+        countPath();
+        files.push(child);
+      } else if (entry.isSymbolicLink()) {
+        try {
+          if ((await statFile(child)).isDirectory()) {
+            countPath();
+            links.push(child);
           }
+        } catch (error) {
+          if (!isMissing(error)) failedPaths += 1;
         }
-        return { files: [], links: [] };
-      }),
-    );
-    return {
-      files: found.flatMap((listing) => listing.files),
-      links: found.flatMap((listing) => listing.links),
-    };
+      }
+    }
+    return { files, links };
   };
   // Linked directories are walked one at a time after the roots, so which alias
   // of a directory gets read, and the resulting file order, stay the same from scan to scan.

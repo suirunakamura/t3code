@@ -29,6 +29,7 @@ const entry = `
   const splitAtPunctuation = ${splitAtPunctuation.toString()};
   const wavAudio = ${wavAudio.toString()};
   const clips = new Map();
+  const MAX_CACHED_CLIPS = 8;
   const packageJson = (name) => {
     const path = findPackageJSON(name, baseUrl);
     if (!path) throw new Error("The " + name + " package is unavailable.");
@@ -93,8 +94,14 @@ const entry = `
           }
         };
         const { voiceClip, ...request } = message.request;
-        if (voiceClip && !clips.has(voiceClip)) clips.set(voiceClip, wavAudio(readFileSync(voiceClip)));
-        const voiceAudio = voiceClip && clips.get(voiceClip);
+        let voiceAudio;
+        if (voiceClip) {
+          voiceAudio = clips.get(voiceClip);
+          if (voiceAudio) clips.delete(voiceClip);
+          else voiceAudio = wavAudio(readFileSync(voiceClip));
+          clips.set(voiceClip, voiceAudio);
+          if (clips.size > MAX_CACHED_CLIPS) clips.delete(clips.keys().next().value);
+        }
         const { lines, ...options } = request;
         const pending = lines.map(({ text, start, end }) => ({ text, span: { start, end } }));
         while (pending.length && !cancelled) {

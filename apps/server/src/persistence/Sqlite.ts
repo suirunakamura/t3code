@@ -117,7 +117,9 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
       // Retain drive-cache flushing at checkpoints on macOS despite its latency cost.
       yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
       // PASSIVE checkpoints retain peak WAL size until the last connection closes.
-      yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
+      yield* sql.unsafe(
+        `PRAGMA journal_size_limit = ${sqliteSize("T3_SQLITE_JOURNAL_SIZE_LIMIT_BYTES", WAL_SIZE_LIMIT_BYTES, Number.MAX_SAFE_INTEGER)};`,
+      );
       if (latest < BUILD_MIGRATION_HEAD) {
         // Index builds sort the entire history. Let SQLite spill to disk on the writer worker.
         yield* sql`PRAGMA temp_store = FILE;`;
