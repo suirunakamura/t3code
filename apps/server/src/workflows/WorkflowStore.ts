@@ -1037,6 +1037,17 @@ export const make = Effect.gen(function* () {
                 THEN opened_at END AS question_at
             `;
             if (rows.length > 0) {
+              // Cancelled runs still need running rows to interrupt their turns and retry
+              // interrupted cleanup. stepsCancelled settles those after the stop pass.
+              if (status !== "cancelled") {
+                yield* sql`
+                  UPDATE workflow_steps
+                  SET status = CASE WHEN result_json IS NOT NULL THEN 'completed' ELSE 'failed' END,
+                      detail = CASE WHEN result_json IS NOT NULL THEN NULL ELSE 'cancelled' END,
+                      ended_at = ${at}
+                  WHERE run_id = ${runId} AND status = 'running'
+                `;
+              }
               const preview = resultPreviewJson(resultJson);
               if (preview !== null) {
                 yield* sql`
@@ -1104,7 +1115,7 @@ export const make = Effect.gen(function* () {
         VALUES (${runId}, ${name}, ${kind}, 'running', 1, ${at})
         ON CONFLICT (run_id, name) DO UPDATE
         SET status = 'running', attempts = attempts + 1, detail = NULL, ended_at = NULL,
-            started_at = excluded.started_at
+            result_json = NULL, said = NULL, started_at = excluded.started_at
         RETURNING attempts
       `.pipe(
         Effect.orDie,
@@ -1395,7 +1406,10 @@ export const make = Effect.gen(function* () {
           .withTransaction(
             Effect.gen(function* () {
               const rows = yield* sql`
-              UPDATE workflow_steps SET status = 'failed', detail = 'cancelled', ended_at = ${at}
+              UPDATE workflow_steps
+              SET status = CASE WHEN result_json IS NOT NULL THEN 'completed' ELSE 'failed' END,
+                  detail = CASE WHEN result_json IS NOT NULL THEN NULL ELSE 'cancelled' END,
+                  ended_at = ${at}
               WHERE run_id = ${runId} AND status = 'running' AND name != ${except}
                 AND (
                   (thread_id IS NULL AND (kind != 'agent' OR ${Number(closeAgentSteps)} = 1))
