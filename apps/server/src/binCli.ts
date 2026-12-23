@@ -19,6 +19,7 @@ import type { authCommand } from "./cli/auth.ts";
 import type { browserCommand } from "./cli/browser.ts";
 import type { claudeHistoryCommand } from "./cli/claudeHistory.ts";
 import type { mcpCommand } from "./cli/connect.ts";
+import type { archiveCommand } from "./cli/archive.ts";
 import type { doctorCommand } from "./cli/doctor.ts";
 import type { environmentCommand } from "./cli/environment.ts";
 import type { feedbackCommand } from "./cli/feedback.ts";
@@ -140,6 +141,7 @@ type LoadedCliSubcommand =
   | typeof themeCommand
   | typeof traceCommand
   | typeof doctorCommand
+  | typeof archiveCommand
   | typeof policyCommand
   | typeof triageCommand
   | typeof connectCommand
@@ -307,6 +309,12 @@ function makeSubcommandEntries(
       description:
         "Inspect this T3 Code data directory and repair it. Pauses and restarts the background service as needed.",
       load: () => import("./cli/doctor.ts").then((m) => m.doctorCommand),
+    },
+    {
+      name: "archive",
+      description:
+        "Move finished old threads into a separate SQLite archive. Dry run unless --apply is passed.",
+      load: () => import("./cli/archive.ts").then((m) => m.archiveCommand),
     },
     {
       name: "policy",

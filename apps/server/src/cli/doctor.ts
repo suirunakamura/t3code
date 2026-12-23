@@ -32,7 +32,7 @@ const COMPACT_STEP_LABELS: Record<DatabaseMaintenance.DatabaseCompactStep, strin
 
 // Holding the server lock refuses a server launched mid-repair, such as one started over SSH.
 // Lock only: acquireServerOwnership would also refuse the older service doctor just stopped.
-const lockServerHome = Effect.fn("runDoctor.lockServerHome")(function* (paths: {
+export const lockServerHome = Effect.fn("runDoctor.lockServerHome")(function* (paths: {
   readonly dbPath: string;
   readonly serverRuntimeStatePath: string;
 }) {
