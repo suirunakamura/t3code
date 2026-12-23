@@ -68,6 +68,8 @@ type TablePlan = {
 // WorkflowRunStatus in @t3tools/contracts minus running, waiting and paused.
 const TERMINAL_WORKFLOW_STATUSES = ["completed", "stopped", "skipped", "cancelled"] as const;
 const SELECTED_RUNS = "temp._archive_selected_runs";
+// Task ids fixed before any delete: deleting scheduled_tasks cascades into its webhook tables.
+const SELECTED_TASKS = "temp._archive_selected_scheduled_tasks";
 // Neutral graph nodes for workflow runs and blockers; thread ids never start with a NUL.
 const RUN_PREFIX = "\u0000run:";
 const JOURNAL_PREFIX = "\u0000unmovable:";
@@ -131,6 +133,20 @@ const readTables = Effect.fn("DatabaseArchive.readTables")(function* (sql: SqlCl
       });
     } else if (cols.includes("run_id") && !isWorkflowTable(table)) {
       unknownRunTables.push(table);
+    }
+  }
+  // scheduled_tasks(task_id) cascades into these tables on delete; move them with their tasks.
+  const tasks = tables.find((t) => t.table === "scheduled_tasks");
+  if (tasks !== undefined && byTable.get("scheduled_tasks")?.includes("task_id")) {
+    for (const child of ["scheduled_task_webhook_pending", "scheduled_task_webhook_replay_keys"]) {
+      if (byTable.get(child)?.includes("task_id") && !tables.some((t) => t.table === child)) {
+        tables.push({
+          table: child,
+          references: [],
+          filter: `task_id IN (SELECT task_id FROM ${SELECTED_TASKS})`,
+          runKeyed: false,
+        });
+      }
     }
   }
   // Delete parents last: workflow_run_result_previews cascades from workflow_runs.
@@ -218,6 +234,37 @@ const plan = Effect.fn("DatabaseArchive.plan")(function* (
       AND (referrer.aggregate_kind <> anchor.aggregate_kind OR referrer.stream_id <> anchor.stream_id)
   `;
   for (const { a, b } of anchorEdges) components.union(a, b);
+  // The run-delete trigger decrements turn_item_counts of the run's thread; a count row of another
+  // thread that points at this run (run_key) would be changed, so tie those threads together.
+  const projectionRunEdges: { readonly a: string; readonly b: string }[] = [];
+  const [hasRunKey] = yield* sql<{ readonly n: number }>`
+    SELECT COUNT(*) AS n FROM pragma_table_info('orchestration_v2_projection_turn_item_counts')
+    WHERE name IN ('run_key', 'thread_id')`;
+  const [hasRuns] = yield* sql<{ readonly n: number }>`
+    SELECT COUNT(*) AS n FROM sqlite_master
+    WHERE type = 'table' AND name = 'orchestration_v2_projection_runs'`;
+  if ((hasRunKey?.n ?? 0) === 2 && (hasRuns?.n ?? 0) === 1) {
+    const rows = yield* sql<{ readonly a: string; readonly b: string }>`
+      SELECT DISTINCT r.thread_id AS a, c.thread_id AS b
+      FROM orchestration_v2_projection_runs AS r
+      JOIN orchestration_v2_projection_turn_item_counts AS c ON c.run_key = r.run_id
+      WHERE c.run_key <> '' AND r.thread_id <> c.thread_id`;
+    projectionRunEdges.push(...rows);
+  }
+  // Same tie through turn_items, whose delete trigger also maintains counts, in case the
+  // aggregate row is missing.
+  const [hasItemRun] = yield* sql<{ readonly n: number }>`
+    SELECT COUNT(*) AS n FROM pragma_table_info('orchestration_v2_projection_turn_items')
+    WHERE name IN ('run_id', 'thread_id')`;
+  if ((hasItemRun?.n ?? 0) === 2 && (hasRuns?.n ?? 0) === 1) {
+    const rows = yield* sql<{ readonly a: string; readonly b: string }>`
+      SELECT DISTINCT r.thread_id AS a, i.thread_id AS b
+      FROM orchestration_v2_projection_runs AS r
+      JOIN orchestration_v2_projection_turn_items AS i ON i.run_id = r.run_id
+      WHERE i.run_id IS NOT NULL AND i.run_id <> '' AND r.thread_id <> i.thread_id`;
+    projectionRunEdges.push(...rows);
+  }
+  for (const { a, b } of projectionRunEdges) components.union(a, b);
 
   // Workflow runs: a run ties together every thread its steps use, and a child run ties to its
   // parent. A run id seen in a table this tool cannot move ties the run to a blocker.
@@ -275,6 +322,7 @@ const plan = Effect.fn("DatabaseArchive.plan")(function* (
   const members = new Map<string, string[]>();
   const nodes = new Set<string>([...candidateIds, ...extraNodes]);
   for (const { a, b } of anchorEdges) (nodes.add(a), nodes.add(b));
+  for (const { a, b } of projectionRunEdges) (nodes.add(a), nodes.add(b));
   for (const { table, references } of tables) {
     const owner = references.includes("thread_id") ? "thread_id" : references[0];
     if (owner === undefined || references.length < 2) continue;
@@ -349,6 +397,8 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
   yield* sql.unsafe(`DELETE FROM ${SELECTED}`);
   yield* sql`CREATE TEMP TABLE IF NOT EXISTS _archive_selected_runs (run_id TEXT PRIMARY KEY)`;
   yield* sql.unsafe(`DELETE FROM ${SELECTED_RUNS}`);
+  yield* sql`CREATE TEMP TABLE IF NOT EXISTS _archive_selected_scheduled_tasks (task_id TEXT PRIMARY KEY)`;
+  yield* sql.unsafe(`DELETE FROM ${SELECTED_TASKS}`);
   return yield* Effect.gen(function* () {
     const result = yield* plan(sql, cutoff);
     for (const threadId of result.selected) {
@@ -356,6 +406,13 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
     }
     for (const runId of result.selectedRuns) {
       yield* sql.unsafe(`INSERT OR IGNORE INTO ${SELECTED_RUNS} (run_id) VALUES (?)`, [runId]);
+    }
+    const taskTable = result.tables.find((t) => t.table === "scheduled_tasks");
+    if (taskTable !== undefined && result.selected.length > 0) {
+      yield* sql.unsafe(
+        `INSERT OR IGNORE INTO ${SELECTED_TASKS} (task_id)
+         SELECT task_id FROM main.scheduled_tasks WHERE ${rowFilter(taskTable)}`,
+      );
     }
     const counts: { table: ThreadTable; rows: number }[] = [];
     for (const table of result.tables) {
@@ -436,12 +493,40 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
       .withTransaction(
       Effect.gen(function* () {
         yield* sql`PRAGMA defer_foreign_keys = ON`;
-        for (const { table, rows } of counts) {
+        // AFTER DELETE triggers and ON DELETE CASCADE can remove target rows of a later table
+        // before its own DELETE runs, so per-statement changes() is not a valid invariant.
+        // Verify the end state instead: no target rows remain, and no non-target row changed.
+        const totalBefore = new Map<string, number>();
+        for (const { table } of counts) {
+          const [row] = yield* sql.unsafe<{ readonly n: number }>(
+            `SELECT COUNT(*) AS n FROM main.${quote(table.table)}`,
+          );
+          totalBefore.set(table.table, row?.n ?? -1);
+        }
+        for (const { table } of counts) {
           yield* sql.unsafe(`DELETE FROM main.${quote(table.table)} WHERE ${rowFilter(table)}`);
-          const [changed] = yield* sql<{ readonly count: number }>`SELECT changes() AS count`;
-          if ((changed?.count ?? -1) !== rows) {
-            return yield* fail(`Deleted ${changed?.count} rows of ${table.table}, expected ${rows}.`);
+        }
+        for (const { table, rows } of counts) {
+          const name = quote(table.table);
+          const [left] = yield* sql.unsafe<{ readonly n: number }>(
+            `SELECT COUNT(*) AS n FROM main.${name} WHERE ${rowFilter(table)}`,
+          );
+          if ((left?.n ?? -1) !== 0) {
+            return yield* fail(`${left?.n} target rows of ${table.table} remain after deletion.`);
           }
+          const [total] = yield* sql.unsafe<{ readonly n: number }>(
+            `SELECT COUNT(*) AS n FROM main.${name}`,
+          );
+          const expected = (totalBefore.get(table.table) ?? -1) - rows;
+          if ((total?.n ?? -1) !== expected) {
+            return yield* fail(
+              `${table.table} has ${total?.n} rows after deletion, expected ${expected} (non-target rows changed).`,
+            );
+          }
+        }
+        const violations = yield* sql<Record<string, unknown>>`PRAGMA foreign_key_check`;
+        if (violations.length > 0) {
+          return yield* fail(`Foreign key check found ${violations.length} violations after deletion.`);
         }
       }),
       )
@@ -463,6 +548,7 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
     Effect.all([
       sql.unsafe(`DROP TABLE IF EXISTS ${SELECTED}`).pipe(Effect.ignore),
       sql.unsafe(`DROP TABLE IF EXISTS ${SELECTED_RUNS}`).pipe(Effect.ignore),
+      sql.unsafe(`DROP TABLE IF EXISTS ${SELECTED_TASKS}`).pipe(Effect.ignore),
     ]),
   ));
 });
