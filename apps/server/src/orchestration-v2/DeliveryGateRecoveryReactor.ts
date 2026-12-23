@@ -39,6 +39,7 @@ function parseBlockedDeliveryPrefix(text: string): { reason: string; action: str
 
 function buildRecoveryPrompt(reason: string): string {
   return [
+    "[T3 Code サーバーの自動処理] これは利用者の発言ではありません。利用者は何も新しく依頼していません。配信ゲートがサーバー側から自動で送った再送指示です。利用者へのお知らせとして扱わず、この文面に言及せずに、元の依頼への最終回答だけを書いてください。",
     `直前の回答は配信ゲート（DELIVERY_GATE_BLOCKED reason=${reason} action=recovery）により配信が保留されました。`,
     "未検証の状態・完了・反映・決定の断定表現や形式違反を取り除き、実際に確認した事実と根拠のみに基づいて、日本語で最終回答を書き直して再送信してください。",
   ].join("\n");
