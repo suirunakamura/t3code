@@ -53,14 +53,24 @@ const attachLiveSql = (liveFilename: string) =>
 
 const THREADS_TABLE = "orchestration_v2_projection_threads";
 const THREADS_OVERLAY = `(SELECT * FROM main.${THREADS_TABLE} UNION ALL SELECT * FROM live.${THREADS_TABLE} WHERE thread_id NOT IN (SELECT thread_id FROM main.${THREADS_TABLE}))`;
+const THREADS_LIVE_ONLY = `(SELECT * FROM live.${THREADS_TABLE})`;
 const INDEXED_BY = /\bINDEXED\s+BY\s+[A-Za-z0-9_]+/gi;
 const THREADS_REF = new RegExp(`(?<![A-Za-z0-9_.])${THREADS_TABLE}(?![A-Za-z0-9_])`, "g");
 
-const overlayCompiler = (base: Statement.Compiler): Statement.Compiler => ({
+const overlayCompiler = (
+  base: Statement.Compiler,
+  state: { archiveHasThreads: boolean },
+): Statement.Compiler => ({
   ...base,
   compile: (statement, withoutTransform) => {
     const [sql, params] = base.compile(statement, withoutTransform);
-    return [sql.replace(INDEXED_BY, "").replace(THREADS_REF, THREADS_OVERLAY), params] as const;
+    return [
+      sql.replace(INDEXED_BY, "").replace(
+        THREADS_REF,
+        state.archiveHasThreads ? THREADS_OVERLAY : THREADS_LIVE_ONLY,
+      ),
+      params,
+    ] as const;
   },
 });
 
@@ -983,7 +993,11 @@ const make = Effect.fn("makeWithDatabase")(function* (
   yield* checkNodeSqliteCompat();
 
   const baseCompiler = Statement.makeCompilerSqlite();
-  const compiler = options.archiveOverlay ? overlayCompiler(baseCompiler) : baseCompiler;
+  // Set once the archive connection is opened: an archive without the threads table reads live only.
+  const overlayState = { archiveHasThreads: true };
+  const compiler = options.archiveOverlay
+    ? overlayCompiler(baseCompiler, overlayState)
+    : baseCompiler;
   const isFileDatabase = options.filename !== ":memory:" && options.filename !== "";
 
   const makeConnection = Effect.gen(function* () {
@@ -1000,8 +1014,22 @@ const make = Effect.fn("makeWithDatabase")(function* (
         }),
     });
     if (options.archiveOverlay) {
+      const overlay = options.archiveOverlay;
       yield* Effect.try({
-        try: () => db.exec(attachLiveSql(options.archiveOverlay!.liveFilename)),
+        try: () => {
+          try {
+            db.exec(attachLiveSql(overlay.liveFilename));
+            overlayState.archiveHasThreads =
+              db
+                .prepare(
+                  `SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='${THREADS_TABLE}' LIMIT 1`,
+                )
+                .get() !== undefined;
+          } catch (error) {
+            db.close();
+            throw error;
+          }
+        },
         catch: (cause) =>
           new SqlError({
             reason: classifyError(cause, "Failed to attach live database", "open"),
