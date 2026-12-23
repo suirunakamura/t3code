@@ -130,7 +130,7 @@ export class AuthSessionRepository extends Context.Service<
     readonly pruneInactive: (
       cutoff: DateTime.Utc,
       connectedSessionIds: ReadonlyArray<AuthSessionId>,
-    ) => Effect.Effect<void, AuthSessionRepositoryError>;
+    ) => Effect.Effect<number, AuthSessionRepositoryError>;
     readonly revoke: (
       input: RevokeAuthSessionInput,
     ) => Effect.Effect<boolean, AuthSessionRepositoryError>;
@@ -604,7 +604,7 @@ export const make = Effect.gen(function* () {
       ),
     );
     // Both ranges use the existing (revoked_at, expires_at, issued_at) index.
-    yield* sql`
+    const deleted = yield* sql<{ readonly session_id: string }>`
       DELETE FROM auth_sessions
       WHERE session_id IN (
         SELECT session_id FROM auth_sessions
@@ -618,12 +618,14 @@ export const make = Effect.gen(function* () {
         ORDER BY expires_at
         LIMIT 250
       )
+      RETURNING session_id
     `.pipe(
       Effect.mapError(
         (cause) =>
           new PersistenceSqlError({ operation: "AuthSessionRepository.pruneInactive", cause }),
       ),
     );
+    return deleted.length;
   });
 
   return {
