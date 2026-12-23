@@ -21,6 +21,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FiberSet from "effect/FiberSet";
@@ -63,6 +64,10 @@ const SETTLE_SCRIPT_SLOT_TIMEOUT = "5 minutes";
 // immediately through per-thread event sweeps and merge sweeps; a full scan reads every
 // non-archived thread (tens of thousands on busy servers), so it must not run every minute.
 const FULL_SWEEP_INTERVAL = "10 minutes";
+// Minimum gap between back-to-back full sweeps. Settles produced by a full sweep itself (and
+// archive/delete bursts) re-request a full sweep; without a floor that self-retriggers
+// full-DB scans back to back.
+const FULL_SWEEP_MIN_COOLDOWN_MS = 60_000;
 
 function toMillis(value: DateTime.Utc | null | undefined): number | null {
   return value == null ? null : DateTime.toEpochMillis(value);
@@ -809,11 +814,28 @@ export const make = Effect.gen(function* () {
   let fullSweepPending = false;
   // A thread that just stopped must not wait behind a full sweep or another thread's host
   // reads: clients hold it in Working only briefly, so a late settle makes it appear and then vanish.
-  const fullSweeps = yield* makeDrainableWorker(() => {
-    // Clear at the start so events during this sweep can request one follow-up.
-    fullSweepPending = false;
-    return runSweep(null);
-  });
+  let lastFullSweepEndedAt = 0;
+  const fullSweeps = yield* makeDrainableWorker(() =>
+    Effect.gen(function* () {
+      if (lastFullSweepEndedAt > 0) {
+        const elapsed = DateTime.toEpochMillis(yield* DateTime.now) - lastFullSweepEndedAt;
+        if (elapsed < FULL_SWEEP_MIN_COOLDOWN_MS) {
+          // Events during the cooldown coalesce into this one pass (pending is still set).
+          yield* Effect.sleep(Duration.millis(FULL_SWEEP_MIN_COOLDOWN_MS - elapsed));
+        }
+      }
+      // Clear after the cooldown, right before the sweep, so events during this sweep can
+      // request one follow-up (which itself waits out the cooldown).
+      fullSweepPending = false;
+      yield* runSweep(null).pipe(
+        Effect.ensuring(
+          Effect.map(DateTime.now, (now) => {
+            lastFullSweepEndedAt = DateTime.toEpochMillis(now);
+          }),
+        ),
+      );
+    }),
+  );
   const enqueueFullSweep = () =>
     Effect.suspend(() => {
       if (fullSweepPending) return Effect.void;
