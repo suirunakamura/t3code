@@ -13594,7 +13594,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     // An archive that cannot be opened leaves the live store untouched.
     return yield* Effect.gen(function* () {
       const archiveSqlContext = yield* Layer.build(
-        NodeSqliteClient.layer({ filename: archivePath, readonly: true }),
+        // readerWorker keeps archive reads off the event loop; no writer worker since it is read-only.
+        NodeSqliteClient.layer({
+          filename: archivePath,
+          readonly: true,
+          readerWorker: true,
+          readerTuning: { cacheSizeKb: 65536, mmapSizeBytes: 1073741824 },
+        }),
       );
       const archiveSql = Context.get(archiveSqlContext, SqlClient.SqlClient);
       const archiveContext = yield* Layer.build(

@@ -19,15 +19,32 @@ export const resolveArchivePath = (): string | null => {
   }
 };
 
-const threadPresent = (sql: SqlClient.SqlClient, threadId: string) =>
+// Phase 1-B keeps the thread's meta row in the live database and moves only heavy child rows, so
+// "the live database has the thread" is not the test; "the live database has its history" is.
+const hasHistory = (sql: SqlClient.SqlClient, threadId: string) =>
   sql<{ readonly present: number }>`
-    SELECT 1 AS present FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId} LIMIT 1
+    SELECT 1 AS present WHERE
+      EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId})
+      OR EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId})
+      OR EXISTS (SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = ${threadId})
   `.pipe(Effect.map((rows) => rows.length > 0));
 
+const archiveHolds = (sql: SqlClient.SqlClient, threadId: string) =>
+  hasHistory(sql, threadId).pipe(
+    Effect.flatMap((history) =>
+      history
+        ? Effect.succeed(true)
+        : sql<{ readonly present: number }>`
+            SELECT 1 AS present FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId} LIMIT 1
+          `.pipe(Effect.map((rows) => rows.length > 0)),
+    ),
+  );
+
 /**
- * Routes a thread-keyed read: the live database answers unless it has no such thread and the
- * archive has it. Any error while probing keeps the live database as the answer, so the archive
- * can only add history, never hide or replace a live thread.
+ * Routes a thread-keyed read: the live database answers unless it holds no history rows for the
+ * thread and the archive holds some (or the thread's row). Probe errors keep the live answer, and
+ * an error from the archive read itself (missing index, damaged page) falls back to the live
+ * answer with a warning, so the archive can only add history, never break a read.
  */
 export const makeArchiveRouter =
   (live: SqlClient.SqlClient, archive: SqlClient.SqlClient) =>
@@ -39,10 +56,18 @@ export const makeArchiveRouter =
   (...args: Args): Effect.Effect<A, E, R> =>
     Effect.gen(function* () {
       const threadId = threadOf(...args);
-      const inLive = yield* threadPresent(live, threadId).pipe(Effect.orElseSucceed(() => true));
+      const inLive = yield* hasHistory(live, threadId).pipe(Effect.orElseSucceed(() => true));
       if (inLive) return yield* liveMethod(...args);
-      const inArchive = yield* threadPresent(archive, threadId).pipe(
+      const inArchive = yield* archiveHolds(archive, threadId).pipe(
         Effect.orElseSucceed(() => false),
       );
-      return yield* (inArchive ? archiveMethod : liveMethod)(...args);
+      if (!inArchive) return yield* liveMethod(...args);
+      return yield* archiveMethod(...args).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("archive read failed; using live database", {
+            threadId,
+            error: String(error),
+          }).pipe(Effect.andThen(liveMethod(...args))),
+        ),
+      );
     });
