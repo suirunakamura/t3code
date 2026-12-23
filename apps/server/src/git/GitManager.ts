@@ -2663,7 +2663,7 @@ export const make = Effect.gen(function* () {
 
   // Cleanup holds a permit for the whole lookup. Background sweeps take one per local
   // read or unbatched request so a GitHub batch can collect more than four heads.
-  const branchPrLookups = yield* Semaphore.make(4);
+  const branchPrLookups = yield* Semaphore.make(2);
   const withCleanupPermit = <A, E, R>(lookup: Effect.Effect<A, E, R>) =>
     Effect.flatMap(GitVcsDriver.BackgroundGitWork, (background) =>
       background ? lookup : branchPrLookups.withPermit(lookup),
@@ -4249,7 +4249,7 @@ export const make = Effect.gen(function* () {
         key.refresh || key.freshGitState || key.retryFailure
           ? Duration.zero
           : Exit.isSuccess(exit)
-            ? Duration.seconds(2)
+            ? Duration.seconds(10)
             : Duration.seconds(5),
     },
   );

@@ -616,8 +616,8 @@ const make = Effect.gen(function* () {
       Effect.catch((cause) =>
         Effect.logWarning("Failed to prune inactive auth sessions", { cause }),
       ),
-      Effect.repeat(Schedule.spaced("1 minute")),
-      Effect.delay("1 minute"),
+      Effect.repeat(Schedule.spaced("10 seconds")),
+      Effect.delay("10 seconds"),
     ),
   );
 
