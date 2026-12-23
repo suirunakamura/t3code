@@ -18,6 +18,7 @@ import {
 } from "@t3tools/contracts";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
@@ -67,7 +68,7 @@ const FULL_SWEEP_INTERVAL = "10 minutes";
 // Minimum gap between back-to-back full sweeps. Settles produced by a full sweep itself (and
 // archive/delete bursts) re-request a full sweep; without a floor that self-retriggers
 // full-DB scans back to back.
-const FULL_SWEEP_MIN_COOLDOWN_MS = 60_000;
+const FULL_SWEEP_MIN_COOLDOWN_NANOS = 60_000_000_000n;
 
 function toMillis(value: DateTime.Utc | null | undefined): number | null {
   return value == null ? null : DateTime.toEpochMillis(value);
@@ -814,14 +815,15 @@ export const make = Effect.gen(function* () {
   let fullSweepPending = false;
   // A thread that just stopped must not wait behind a full sweep or another thread's host
   // reads: clients hold it in Working only briefly, so a late settle makes it appear and then vanish.
-  let lastFullSweepEndedAt = 0;
+  // Monotonic clock: wall-clock steps (NTP, manual changes) must not stretch or skip the cooldown.
+  let lastFullSweepEndedAtNanos: bigint | null = null;
   const fullSweeps = yield* makeDrainableWorker(() =>
     Effect.gen(function* () {
-      if (lastFullSweepEndedAt > 0) {
-        const elapsed = DateTime.toEpochMillis(yield* DateTime.now) - lastFullSweepEndedAt;
-        if (elapsed < FULL_SWEEP_MIN_COOLDOWN_MS) {
+      if (lastFullSweepEndedAtNanos !== null) {
+        const elapsedNanos = (yield* Clock.currentTimeNanos) - lastFullSweepEndedAtNanos;
+        if (elapsedNanos >= 0n && elapsedNanos < FULL_SWEEP_MIN_COOLDOWN_NANOS) {
           // Events during the cooldown coalesce into this one pass (pending is still set).
-          yield* Effect.sleep(Duration.millis(FULL_SWEEP_MIN_COOLDOWN_MS - elapsed));
+          yield* Effect.sleep(Duration.nanos(FULL_SWEEP_MIN_COOLDOWN_NANOS - elapsedNanos));
         }
       }
       // Clear after the cooldown, right before the sweep, so events during this sweep can
@@ -829,8 +831,8 @@ export const make = Effect.gen(function* () {
       fullSweepPending = false;
       yield* runSweep(null).pipe(
         Effect.ensuring(
-          Effect.map(DateTime.now, (now) => {
-            lastFullSweepEndedAt = DateTime.toEpochMillis(now);
+          Effect.map(Clock.currentTimeNanos, (nowNanos) => {
+            lastFullSweepEndedAtNanos = nowNanos;
           }),
         ),
       );
