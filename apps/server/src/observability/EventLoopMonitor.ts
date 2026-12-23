@@ -105,15 +105,22 @@ export const makeLagTracker = (timerMs: number, startedAt: number) => {
   };
 };
 
-const takeMark = (monotonicMs: number, epochMs: number) => {
-  const thread = process.threadCpuUsage?.();
-  return {
-    monotonicMs,
-    epochMs,
-    usage: process.resourceUsage(),
-    threadCpuUs: thread === undefined ? undefined : thread.user + thread.system,
-  };
+// Missing on older Node, and throws on platforms that cannot report it.
+const threadCpuUs = () => {
+  try {
+    const thread = process.threadCpuUsage?.();
+    return thread === undefined ? undefined : thread.user + thread.system;
+  } catch {
+    return undefined;
+  }
 };
+
+const takeMark = (monotonicMs: number, epochMs: number) => ({
+  monotonicMs,
+  epochMs,
+  usage: process.resourceUsage(),
+  threadCpuUs: threadCpuUs(),
+});
 
 const makeNodeSampler = Effect.gen(function* () {
   const startedAt = NodePerfHooks.performance.now();
@@ -123,7 +130,8 @@ const makeNodeSampler = Effect.gen(function* () {
   let worstInterval: LagInterval | undefined;
   const observe = (now: number) => {
     const next = takeMark(now, clock.currentTimeMillisUnsafe());
-    const lagMs = Math.round(next.monotonicMs - mark.monotonicMs - LAG_TIMER_MS);
+    // Unrounded, so near-equal intervals still pick the latest one.
+    const lagMs = next.monotonicMs - mark.monotonicMs - LAG_TIMER_MS;
     if (worstInterval === undefined || lagMs > worstInterval.lagMs) {
       worstInterval = {
         lagMs,
@@ -210,7 +218,7 @@ const encodeStallLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.
 const isoFromMillis = (epochMs: number) => DateTime.formatIso(DateTime.makeUnsafe(epochMs));
 
 const describeInterval = (interval: LagInterval) => ({
-  lagMs: interval.lagMs,
+  lagMs: Math.round(interval.lagMs),
   startedAt: isoFromMillis(interval.startedAtMs),
   endedAt: isoFromMillis(interval.endedAtMs),
   cpuUserMs: Math.round(interval.cpuUserUs / 1000),
