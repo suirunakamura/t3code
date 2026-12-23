@@ -611,14 +611,17 @@ const make = Effect.gen(function* () {
     Effect.gen(function* () {
       const cutoff = DateTime.subtractDuration(yield* DateTime.now, Duration.days(1));
       const connected = yield* Ref.get(connectedSessionsRef);
-      yield* authSessions.pruneInactive(cutoff, Array.from(connected.keys()));
-    }).pipe(
-      Effect.catch((cause) =>
-        Effect.logWarning("Failed to prune inactive auth sessions", { cause }),
-      ),
-      Effect.repeat(Schedule.spaced("1 minute")),
-      Effect.delay("1 minute"),
-    ),
+      const deleted = yield* authSessions
+        .pruneInactive(cutoff, Array.from(connected.keys()))
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Failed to prune inactive auth sessions", { cause }).pipe(
+              Effect.as(0),
+            ),
+          ),
+        );
+      yield* Effect.sleep(deleted >= 250 ? "1 second" : "1 minute");
+    }).pipe(Effect.forever, Effect.delay("1 minute")),
   );
 
   const emitUpsert = (clientSession: AuthClientSession) =>

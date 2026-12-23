@@ -4249,7 +4249,7 @@ export const make = Effect.gen(function* () {
         key.refresh || key.freshGitState || key.retryFailure
           ? Duration.zero
           : Exit.isSuccess(exit)
-            ? Duration.seconds(2)
+            ? Duration.seconds(10)
             : Duration.seconds(5),
     },
   );
