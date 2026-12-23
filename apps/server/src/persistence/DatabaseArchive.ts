@@ -100,6 +100,16 @@ const readTables = Effect.fn("DatabaseArchive.readTables")(function* (sql: SqlCl
           runKeyed: false,
         });
       }
+    } else if (table === "workflow_mail" && cols.includes("address")) {
+      // Mail for a sleeping run is addressed `run:<id>:<wait>`; it leaves with that run. Mail
+      // addressed by `key:<workflow>:<key>` belongs to no run and stays.
+      tables.push({
+        table,
+        references: [],
+        filter: `EXISTS (SELECT 1 FROM ${SELECTED_RUNS} AS sr
+          WHERE substr(address, 1, length('run:' || sr.run_id || ':')) = 'run:' || sr.run_id || ':')`,
+        runKeyed: true,
+      });
     } else if (isWorkflowTable(table) && cols.includes("run_id")) {
       // Workflow tables are moved as whole runs: a run is archived only with every thread its
       // steps touch, so no step, wait or preview is left without its run.
