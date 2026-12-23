@@ -3,6 +3,7 @@
 // store behaves exactly as before. The archive is opened read-only and is never written.
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Startup-time existence probe of an optional file; Effect's FileSystem would add a service requirement to the shared layer.
 import * as NodeFS from "node:fs";
 
@@ -56,9 +57,13 @@ export const makeArchiveRouter =
   (...args: Args): Effect.Effect<A, E, R> =>
     Effect.gen(function* () {
       const threadId = threadOf(...args);
-      const inLive = yield* hasHistory(live, threadId).pipe(Effect.orElseSucceed(() => true));
+      const inLive = yield* hasHistory(live, threadId).pipe(
+        NodeSqliteClient.readOnly,
+        Effect.orElseSucceed(() => true),
+      );
       if (inLive) return yield* liveMethod(...args);
       const inArchive = yield* archiveHolds(archive, threadId).pipe(
+        NodeSqliteClient.readOnly,
         Effect.orElseSucceed(() => false),
       );
       if (!inArchive) return yield* liveMethod(...args);

@@ -13593,12 +13593,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     const digests = yield* Digest.Digest;
     // An archive that cannot be opened leaves the live store untouched.
     return yield* Effect.gen(function* () {
+      // The archive keeps no thread meta rows (Phase 1-B) and may lack the live indexes; the overlay
+      // reads meta rows from the live file and drops INDEXED BY hints for this client only.
+      const liveFile = (yield* liveSql<{ readonly name: string; readonly file: string }>`
+        PRAGMA database_list`).find((row) => row.name === "main")?.file;
+      if (liveFile === undefined || liveFile === "") return live;
       const archiveSqlContext = yield* Layer.build(
         // readerWorker keeps archive reads off the event loop; no writer worker since it is read-only.
         NodeSqliteClient.layer({
           filename: archivePath,
           readonly: true,
           readerWorker: true,
+          archiveOverlay: { liveFilename: liveFile },
           readerTuning: { cacheSizeKb: 65536, mmapSizeBytes: 1073741824 },
         }),
       );

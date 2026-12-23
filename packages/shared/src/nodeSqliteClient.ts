@@ -40,7 +40,29 @@ export interface SqliteClientConfig {
     | undefined;
   /** Runs the writer and WAL checkpoints off the event loop. Ignored for in-memory databases. */
   readonly writerWorker?: boolean | undefined;
+  /**
+   * For a read-only archive file whose thread meta rows stay in the live database: attaches the live
+   * file (read-only, as `live`), drops `INDEXED BY` hints (an archive may not carry the indexes), and
+   * reads `orchestration_v2_projection_threads` as the archive's rows plus the live rows it lacks.
+   */
+  readonly archiveOverlay?: { readonly liveFilename: string } | undefined;
 }
+
+const attachLiveSql = (liveFilename: string) =>
+  `ATTACH DATABASE '${liveFilename.replaceAll("'", "''")}' AS live;`;
+
+const THREADS_TABLE = "orchestration_v2_projection_threads";
+const THREADS_OVERLAY = `(SELECT * FROM main.${THREADS_TABLE} UNION ALL SELECT * FROM live.${THREADS_TABLE} WHERE thread_id NOT IN (SELECT thread_id FROM main.${THREADS_TABLE}))`;
+const INDEXED_BY = /\bINDEXED\s+BY\s+[A-Za-z0-9_]+/gi;
+const THREADS_REF = new RegExp(`(?<![A-Za-z0-9_.])${THREADS_TABLE}(?![A-Za-z0-9_])`, "g");
+
+const overlayCompiler = (base: Statement.Compiler): Statement.Compiler => ({
+  ...base,
+  compile: (statement, withoutTransform) => {
+    const [sql, params] = base.compile(statement, withoutTransform);
+    return [sql.replace(INDEXED_BY, "").replace(THREADS_REF, THREADS_OVERLAY), params] as const;
+  },
+});
 
 // SqlClient masks transaction acquisition, so readOnly carries the caller's interruption policy.
 const ReadOnly = Context.Reference<typeof Effect.interruptible | undefined>(
@@ -221,6 +243,9 @@ try {
     allowExtension: workerData.allowExtension,
   });
   next.exec("PRAGMA busy_timeout = 15000;");
+  if (workerData.attachLive) {
+    next.exec("ATTACH DATABASE '" + workerData.attachLive.replaceAll("'", "''") + "' AS live;");
+  }
   if (workerData.readerTuning) {
     next.exec("PRAGMA cache_size = " + (-workerData.readerTuning.cacheSizeKb));
     next.exec("PRAGMA mmap_size = " + workerData.readerTuning.mmapSizeBytes);
@@ -452,6 +477,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly readOnly: boolean;
   readonly onReply?: () => void;
   readonly readerTuning?: SqliteClientConfig["readerTuning"];
+  readonly attachLive?: string | undefined;
 }) {
   const label = options.role === "reader" ? "Database reader" : "Database writer";
   const readOnly = options.readOnly;
@@ -478,6 +504,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
         allowExtension: false,
         prepareCacheSize: 200,
         readerTuning: options.readerTuning,
+        attachLive: options.attachLive,
       },
     });
     let announce: (startup: WorkerStartup) => void = () => {};
@@ -757,12 +784,14 @@ const makeReader = Effect.fnUntraced(function* (
   filename: string,
   pool: { unavailable: boolean },
   readerTuning: SqliteClientConfig["readerTuning"],
+  attachLive?: string,
 ) {
   const acquire = yield* makeWorkerConnection({
     filename,
     role: "reader",
     readOnly: true,
     readerTuning,
+    attachLive,
   });
   const scope = yield* Effect.scope;
   const context = yield* Effect.context<never>();
@@ -953,7 +982,8 @@ const make = Effect.fn("makeWithDatabase")(function* (
 ): Effect.fn.Return<Client.SqlClient, SqlError, Scope.Scope | Reactivity.Reactivity> {
   yield* checkNodeSqliteCompat();
 
-  const compiler = Statement.makeCompilerSqlite();
+  const baseCompiler = Statement.makeCompilerSqlite();
+  const compiler = options.archiveOverlay ? overlayCompiler(baseCompiler) : baseCompiler;
   const isFileDatabase = options.filename !== ":memory:" && options.filename !== "";
 
   const makeConnection = Effect.gen(function* () {
@@ -969,6 +999,15 @@ const make = Effect.fn("makeWithDatabase")(function* (
           reason: classifyError(cause, "Failed to open database", "open"),
         }),
     });
+    if (options.archiveOverlay) {
+      yield* Effect.try({
+        try: () => db.exec(attachLiveSql(options.archiveOverlay!.liveFilename)),
+        catch: (cause) =>
+          new SqlError({
+            reason: classifyError(cause, "Failed to attach live database", "open"),
+          }),
+      });
+    }
     yield* Scope.addFinalizer(
       scope,
       Effect.try({
@@ -1123,7 +1162,12 @@ const make = Effect.fn("makeWithDatabase")(function* (
       ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
           Effect.map(
             Effect.all([
-              makeReader(options.filename, readerPool, options.readerTuning),
+              makeReader(
+                options.filename,
+                readerPool,
+                options.readerTuning,
+                options.archiveOverlay?.liveFilename,
+              ),
               Semaphore.make(1),
             ]),
             ([acquire, lock]) => ({
