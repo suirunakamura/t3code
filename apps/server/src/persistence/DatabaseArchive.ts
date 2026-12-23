@@ -251,6 +251,19 @@ const plan = Effect.fn("DatabaseArchive.plan")(function* (
       WHERE c.run_key <> '' AND r.thread_id <> c.thread_id`;
     projectionRunEdges.push(...rows);
   }
+  // Same tie through turn_items, whose delete trigger also maintains counts, in case the
+  // aggregate row is missing.
+  const [hasItemRun] = yield* sql<{ readonly n: number }>`
+    SELECT COUNT(*) AS n FROM pragma_table_info('orchestration_v2_projection_turn_items')
+    WHERE name IN ('run_id', 'thread_id')`;
+  if ((hasItemRun?.n ?? 0) === 2 && (hasRuns?.n ?? 0) === 1) {
+    const rows = yield* sql<{ readonly a: string; readonly b: string }>`
+      SELECT DISTINCT r.thread_id AS a, i.thread_id AS b
+      FROM orchestration_v2_projection_runs AS r
+      JOIN orchestration_v2_projection_turn_items AS i ON i.run_id = r.run_id
+      WHERE i.run_id IS NOT NULL AND i.run_id <> '' AND r.thread_id <> i.thread_id`;
+    projectionRunEdges.push(...rows);
+  }
   for (const { a, b } of projectionRunEdges) components.union(a, b);
 
   // Workflow runs: a run ties together every thread its steps use, and a child run ties to its
