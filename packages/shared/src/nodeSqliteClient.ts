@@ -238,6 +238,7 @@ const NOT_WAL = "ERR_SQLITE_NOT_WAL";
 // incremental_vacuum yields one zero-column row per freed page. run() stops at the first.
 // Only drain small batches: zero and overflowing counts can vacuum the entire free list.
 const incrementalVacuum = /^\s*PRAGMA\s+incremental_vacuum\s*\(\s*[1-9]\d{0,3}\s*\)/i;
+const transactionControl = /^\s*(BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
 
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
@@ -295,6 +296,13 @@ parentPort.on("message", (request) => {
   }
   const { id, values, raw, safeIntegers, received, savepoints, batch } = request;
   const receivedAt = performance.now();
+  // Time blocked on the receiver is not SQLite time.
+  let blockedMs = 0;
+  const awaitReceipt = () => {
+    const since = performance.now();
+    Atomics.wait(received, 0, 0);
+    blockedMs += performance.now() - since;
+  };
   let sql = request.sql;
   let operation = "open";
   let iterator;
@@ -343,7 +351,7 @@ parentPort.on("message", (request) => {
         }
         if (rows.length > 0 && (rows.length >= 16384 || bytes + rowBytes > 8 * 1024 * 1024)) {
           // Build the next batch during receipt, but allow only one unacknowledged message.
-          if (pendingBatch) Atomics.wait(received, 0, 0);
+          if (pendingBatch) awaitReceipt();
           if (canceled()) break;
           Atomics.store(received, 0, 0);
           parentPort.postMessage({ id, rows, more: true });
@@ -357,12 +365,12 @@ parentPort.on("message", (request) => {
       }
       counts?.push(count);
     }
-    if (pendingBatch) Atomics.wait(received, 0, 0);
+    if (pendingBatch) awaitReceipt();
     if (atomic) {
       db.exec("COMMIT");
       atomic = false;
     }
-    const ms = performance.now() - receivedAt;
+    const ms = performance.now() - receivedAt - blockedMs;
     if (counts) parentPort.postMessage({ id, rows, counts, ms });
     else parentPort.postMessage({ id, rows: canceled() ? [] : rows, ms });
   } catch (error) {
@@ -388,7 +396,7 @@ parentPort.on("message", (request) => {
     parentPort.postMessage({
       id,
       error: { operation, ...describe(error) },
-      ms: performance.now() - receivedAt,
+      ms: performance.now() - receivedAt - blockedMs,
     });
   }
 });
@@ -596,7 +604,12 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             : Effect.fail(failedWith({ message: stoppedMessage }, "execute"));
         }
         const safeIntegers = Boolean(Context.get(fiber.context, Client.SafeIntegers));
-        const span = Context.getOrUndefined(fiber.context, Tracer.ParentSpan);
+        // Transaction controls run without their own span as parent, so their time would
+        // land on the caller's span.
+        const span =
+          "sql" in input && transactionControl.test(input.sql)
+            ? undefined
+            : Context.getOrUndefined(fiber.context, Tracer.ParentSpan);
         const reply = Effect.callback<ReadonlyArray<any>, SqlError>((resume) => {
           const id = nextRequestId++;
           const postedAt = performance.now();
@@ -609,7 +622,8 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             resume: (reply) => {
               // exec is SQLite time on the worker; the rest of the round trip is queueing,
               // transfer and event loop delay.
-              if (span?._tag === "Span" && reply.ms !== undefined) {
+              // An interrupted statement can get its reply after its span has ended.
+              if (span?._tag === "Span" && span.status._tag !== "Ended" && reply.ms !== undefined) {
                 span.attribute("db.worker_exec_ms", reply.ms);
                 span.attribute("db.worker_round_trip_ms", performance.now() - postedAt);
               }
