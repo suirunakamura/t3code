@@ -10,6 +10,7 @@ import {
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Digest from "effect/crypto/Digest";
+import { makeArchiveRouter, resolveArchivePath } from "./ProjectionArchiveFallback.ts";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
@@ -2812,7 +2813,7 @@ const isInlineWorkOutput = (payloadJson: string) => {
 
 type ProjectionStoreServices = SqlClient.SqlClient | Digest.Digest;
 
-export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> = Layer.effect(
+const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> = Layer.effect(
   ProjectionStoreV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -13578,4 +13579,63 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadAttachmentIds: readOnReader(getThreadAttachmentIds),
     } satisfies ProjectionStoreV2Shape;
   }),
+);
+
+// With T3_SQLITE_ARCHIVE_PATH naming an existing archive file, thread reads for threads that are
+// not in the live database fall back to that archive, opened read-only. Otherwise this is `layerLive`.
+export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> = Layer.effect(
+  ProjectionStoreV2,
+  Effect.gen(function* () {
+    const live = yield* ProjectionStoreV2;
+    const archivePath = resolveArchivePath();
+    if (archivePath === null) return live;
+    const liveSql = yield* SqlClient.SqlClient;
+    const digests = yield* Digest.Digest;
+    // An archive that cannot be opened leaves the live store untouched.
+    return yield* Effect.gen(function* () {
+      // The archive keeps no thread meta rows (Phase 1-B) and may lack the live indexes; the overlay
+      // reads meta rows from the live file and drops INDEXED BY hints for this client only.
+      const liveFile = (yield* liveSql<{ readonly name: string; readonly file: string }>`
+        PRAGMA database_list`).find((row) => row.name === "main")?.file;
+      if (liveFile === undefined || liveFile === "") return live;
+      const archiveSqlContext = yield* Layer.build(
+        // readerWorker keeps archive reads off the event loop; no writer worker since it is read-only.
+        NodeSqliteClient.layer({
+          filename: archivePath,
+          readonly: true,
+          readerWorker: true,
+          archiveOverlay: { liveFilename: liveFile },
+          readerTuning: { cacheSizeKb: 65536, mmapSizeBytes: 1073741824 },
+        }),
+      );
+      const archiveSql = Context.get(archiveSqlContext, SqlClient.SqlClient);
+      const archiveContext = yield* Layer.build(
+        layerLive.pipe(
+          Layer.provide(
+            Layer.merge(
+              Layer.succeedContext(archiveSqlContext),
+              Layer.succeed(Digest.Digest, digests),
+            ),
+          ),
+        ),
+      );
+      const archive = Context.get(archiveContext, ProjectionStoreV2);
+      const route = makeArchiveRouter(liveSql, archiveSql);
+      return {
+        ...live,
+        getThreadHistoryPage: route(
+          live.getThreadHistoryPage,
+          archive.getThreadHistoryPage,
+          (t) => t,
+        ),
+        getTimelinePage: route(live.getTimelinePage, archive.getTimelinePage, (t) => t),
+        getMessageCount: route(live.getMessageCount, archive.getMessageCount, (t) => t),
+        getSubagentCount: route(live.getSubagentCount, archive.getSubagentCount, (t) => t),
+        getRunCount: route(live.getRunCount, archive.getRunCount, (t) => t),
+        getTurnItem: route(live.getTurnItem, archive.getTurnItem, (input) => input.threadId),
+        getMessagesById: route(live.getMessagesById, archive.getMessagesById, (t) => t),
+        getThreadSnapshot: route(live.getThreadSnapshot, archive.getThreadSnapshot, (t) => t),
+      } satisfies ProjectionStoreV2Shape;
+    }).pipe(Effect.catch(() => Effect.succeed(live)));
+  }).pipe(Effect.provide(layerLive)),
 );
