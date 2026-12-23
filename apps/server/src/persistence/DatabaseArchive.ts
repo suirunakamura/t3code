@@ -65,6 +65,8 @@ type TablePlan = {
   readonly unknownRunTables: ReadonlyArray<string>;
 };
 
+// WorkflowRunStatus in @t3tools/contracts minus running, waiting and paused.
+const TERMINAL_WORKFLOW_STATUSES = ["completed", "stopped", "skipped", "cancelled"] as const;
 const SELECTED_RUNS = "temp._archive_selected_runs";
 // Neutral graph nodes for workflow runs and blockers; thread ids never start with a NUL.
 const RUN_PREFIX = "\u0000run:";
@@ -242,6 +244,18 @@ const plan = Effect.fn("DatabaseArchive.plan")(function* (
     for (const { run_id, parent } of rows) {
       link(RUN_PREFIX + run_id, RUN_PREFIX + parent);
       runNodes.add(RUN_PREFIX + parent);
+    }
+  }
+  // Only an ended run may leave. Anything not provably ended (running, waiting, paused, no
+  // ended_at, or a status this tool does not know) ties its group to a blocker.
+  if (tables.some((table) => table.table === "workflow_runs")) {
+    const live = yield* sql<{ readonly run_id: string }>`
+      SELECT run_id FROM workflow_runs
+      WHERE ended_at IS NULL OR status IS NULL OR status NOT IN ${sql.in(TERMINAL_WORKFLOW_STATUSES)}
+    `;
+    for (const { run_id } of live) {
+      link(RUN_PREFIX + run_id, JOURNAL_PREFIX + "unfinished workflow run");
+      extraNodes.add(JOURNAL_PREFIX + "unfinished workflow run");
     }
   }
   const hasWorkflowRuns = tables.some((table) => table.table === "workflow_runs");
