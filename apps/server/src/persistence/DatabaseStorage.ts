@@ -186,14 +186,14 @@ const make = Effect.gen(function* () {
     yield* fs.writeFileString(compactedAtPath, String(completedAt)).pipe(Effect.ignore);
     catchingUp = result.hasMoreExpired || result.deletedEventCount >= CATCH_UP_DELETED_EVENTS;
     yield* Effect.logInfo("Orchestration history compaction lag", {
-      backlogEvents: result.backlogEvents,
+      backlogSequenceSpan: result.backlogSequenceSpan,
       hasMoreExpired: result.hasMoreExpired,
       deletedEventCount: result.deletedEventCount,
       truncatedTurnItemCount: result.truncatedTurnItemCount,
       reclaimableBytes: result.reclaimableBytes,
       headSequence: result.headSequence,
       prunedThrough: result.prunedThrough,
-      retainedEvents: result.retainedEvents,
+      retainedSequenceSpan: result.retainedSequenceSpan,
       nextPassInHours: Duration.toHours(catchingUp ? CATCH_UP_INTERVAL : COMPACTION_INTERVAL),
     });
     if (
@@ -218,8 +218,14 @@ const make = Effect.gen(function* () {
   const untilDueMs = Number.isFinite(lastCompactedAt)
     ? lastCompactedAt + intervalMs - (yield* Clock.currentTimeMillis)
     : 0;
+  // Catch-up state is lost on restart, so the first pass is capped at the catch-up interval to
+  // discover any backlog quickly; later passes pick catch-up or steady-state from the result.
   const firstCompactionDelay = Duration.millis(
-    Math.min(intervalMs, Math.max(Duration.toMillis(Duration.minutes(1)), untilDueMs)),
+    Math.min(
+      Duration.toMillis(CATCH_UP_INTERVAL),
+      intervalMs,
+      Math.max(Duration.toMillis(Duration.minutes(1)), untilDueMs),
+    ),
   );
 
   yield* forkParked(
