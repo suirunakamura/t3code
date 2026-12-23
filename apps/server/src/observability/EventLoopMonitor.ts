@@ -3,6 +3,7 @@ import * as NodePerfHooks from "node:perf_hooks";
 
 import type { ServerEventLoopStall } from "@t3tools/contracts";
 import { RotatingFileSink, RotatingFileSinkError } from "@t3tools/shared/logging";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -22,7 +23,8 @@ import * as Metrics from "./Metrics.ts";
 const LAG_TIMER_MS = 1000;
 const STALL_THRESHOLD_MS = 2000;
 const SAMPLE_INTERVAL = "30 seconds";
-const STALL_LOG_MAX_BYTES = 256 * 1024;
+// Each line carries the worst timer interval, so this keeps about as many stalls as before.
+const STALL_LOG_MAX_BYTES = 512 * 1024;
 // Long enough that users felt it. Shorter stalls stay in the log only.
 const NOTICEABLE_STALL_MS = 5000;
 // Clients show what they get, so an old stall must not explain a new drop.
@@ -58,6 +60,26 @@ export interface EventLoopReadings {
   /** One-minute load average, undefined on Windows. */
   readonly loadAverage: number | undefined;
   readonly cpuCount: number;
+  /** The lag timer interval that ran latest within these readings. */
+  readonly worstInterval?: LagInterval | undefined;
+}
+
+/**
+ * One lag timer interval. Little CPU over a long wall time means the thread was waiting
+ * (I/O, lock or no CPU given to it) and not computing.
+ */
+export interface LagInterval {
+  readonly lagMs: number;
+  /** Epoch ms when the timer was last seen and when it next ran. */
+  readonly startedAtMs: number;
+  readonly endedAtMs: number;
+  /** Whole process CPU over the interval, in µs. */
+  readonly cpuUserUs: number;
+  readonly cpuSystemUs: number;
+  /** Main thread CPU over the interval, in µs. Undefined where Node cannot report it. */
+  readonly threadCpuUs: number | undefined;
+  readonly majorPageFaults: number;
+  readonly involuntaryContextSwitches: number;
 }
 
 /**
@@ -83,9 +105,53 @@ export const makeLagTracker = (timerMs: number, startedAt: number) => {
   };
 };
 
+// Missing on older Node, and throws on platforms that cannot report it.
+const threadCpuUs = () => {
+  try {
+    const thread = process.threadCpuUsage?.();
+    return thread === undefined ? undefined : thread.user + thread.system;
+  } catch {
+    return undefined;
+  }
+};
+
+const takeMark = (monotonicMs: number, epochMs: number) => ({
+  monotonicMs,
+  epochMs,
+  usage: process.resourceUsage(),
+  threadCpuUs: threadCpuUs(),
+});
+
 const makeNodeSampler = Effect.gen(function* () {
-  const lag = makeLagTracker(LAG_TIMER_MS, NodePerfHooks.performance.now());
-  yield* Effect.sync(() => lag.tick(NodePerfHooks.performance.now())).pipe(
+  const startedAt = NodePerfHooks.performance.now();
+  const lag = makeLagTracker(LAG_TIMER_MS, startedAt);
+  const clock = yield* Clock.Clock;
+  let mark = takeMark(startedAt, clock.currentTimeMillisUnsafe());
+  let worstInterval: LagInterval | undefined;
+  const observe = (now: number) => {
+    const next = takeMark(now, clock.currentTimeMillisUnsafe());
+    // Unrounded, so near-equal intervals still pick the latest one.
+    const lagMs = next.monotonicMs - mark.monotonicMs - LAG_TIMER_MS;
+    if (worstInterval === undefined || lagMs > worstInterval.lagMs) {
+      worstInterval = {
+        lagMs,
+        startedAtMs: mark.epochMs,
+        endedAtMs: next.epochMs,
+        cpuUserUs: next.usage.userCPUTime - mark.usage.userCPUTime,
+        cpuSystemUs: next.usage.systemCPUTime - mark.usage.systemCPUTime,
+        threadCpuUs:
+          next.threadCpuUs === undefined || mark.threadCpuUs === undefined
+            ? undefined
+            : next.threadCpuUs - mark.threadCpuUs,
+        majorPageFaults: next.usage.majorPageFault - mark.usage.majorPageFault,
+        involuntaryContextSwitches:
+          next.usage.involuntaryContextSwitches - mark.usage.involuntaryContextSwitches,
+      };
+    }
+    mark = next;
+    lag.tick(now);
+  };
+  yield* Effect.sync(() => observe(NodePerfHooks.performance.now())).pipe(
     Effect.repeat(Schedule.spaced(`${LAG_TIMER_MS} millis`)),
     Effect.forkScoped,
   );
@@ -97,6 +163,8 @@ const makeNodeSampler = Effect.gen(function* () {
     const nextElu = NodePerfHooks.performance.eventLoopUtilization();
     const nextUsage = process.resourceUsage();
     const nextSampledAt = NodePerfHooks.performance.now();
+    // Includes the gap still pending, as `lag.take` does.
+    observe(nextSampledAt);
     const memory = process.memoryUsage();
     const loop = NodePerfHooks.performance.eventLoopUtilization(nextElu, elu);
     const readings: EventLoopReadings = {
@@ -117,7 +185,9 @@ const makeNodeSampler = Effect.gen(function* () {
       // Windows has no load average and reports 0, which a running process never sees elsewhere.
       loadAverage: NodeOS.loadavg()[0] || undefined,
       cpuCount: NodeOS.availableParallelism(),
+      worstInterval,
     };
+    worstInterval = undefined;
     elu = nextElu;
     usage = nextUsage;
     sampledAt = nextSampledAt;
@@ -145,6 +215,21 @@ const recordGauges = Effect.fnUntraced(function* (readings: EventLoopReadings) {
 
 const encodeStallLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
+const isoFromMillis = (epochMs: number) => DateTime.formatIso(DateTime.makeUnsafe(epochMs));
+
+const describeInterval = (interval: LagInterval) => ({
+  lagMs: Math.round(interval.lagMs),
+  startedAt: isoFromMillis(interval.startedAtMs),
+  endedAt: isoFromMillis(interval.endedAtMs),
+  cpuUserMs: Math.round(interval.cpuUserUs / 1000),
+  cpuSystemMs: Math.round(interval.cpuSystemUs / 1000),
+  ...(interval.threadCpuUs === undefined
+    ? {}
+    : { threadCpuMs: Math.round(interval.threadCpuUs / 1000) }),
+  majorPageFaults: interval.majorPageFaults,
+  involuntaryContextSwitches: interval.involuntaryContextSwitches,
+});
+
 export interface StallLogOptions {
   readonly filePath: string;
   readonly maxBytes: number;
@@ -158,6 +243,9 @@ const layerWith = (
     EventLoopMonitor,
     Effect.gen(function* () {
       const sample = yield* makeSampler;
+      const processStartedAt = isoFromMillis(
+        (yield* Clock.currentTimeMillis) - process.uptime() * 1000,
+      );
       // Clients sample on connect as well as the timer, and the sampler resets shared state.
       const sampling = yield* Semaphore.make(1);
       const warmedUp = yield* Ref.make(false);
@@ -220,7 +308,19 @@ const layerWith = (
           Effect.withSpan("server.eventLoop.stall", { root: true, level: "Warn", attributes }),
         );
         if (stallSink !== undefined) {
-          yield* encodeStallLine({ time: detectedAt, ...attributes }).pipe(
+          const interval = readings.worstInterval;
+          yield* encodeStallLine({
+            time: detectedAt,
+            ...attributes,
+            pid: process.pid,
+            processStartedAt,
+            sampleWindowMs: Math.round(readings.elapsedMs),
+            ...(loadAverage === undefined
+              ? {}
+              : { loadAverage: Math.round(loadAverage * 10) / 10 }),
+            cpuCount,
+            ...(interval === undefined ? {} : { worstInterval: describeInterval(interval) }),
+          }).pipe(
             Effect.flatMap((line) =>
               Effect.try({
                 try: () => stallSink.write(`${line}\n`),
