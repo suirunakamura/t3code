@@ -114,7 +114,7 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
       // FULL fsyncs every event commit; NORMAL syncs only at WAL checkpoints.
       // App crashes lose nothing; OS crashes or power loss can roll back post-checkpoint commits without corruption.
       yield* sql`PRAGMA synchronous = NORMAL;`;
-      // macOS fsync misses drive caches; F_FULLFSYNC flushes them at checkpoints and is ignored elsewhere.
+      // Retain drive-cache flushing at checkpoints on macOS despite its latency cost.
       yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
       // PASSIVE checkpoints retain peak WAL size until the last connection closes.
       yield* sql.unsafe(`PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`);
@@ -170,7 +170,10 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
       sqliteClientLayer({
         filename: dbPath,
         readerWorker: true,
-        readerTuning: sqliteTuning(),
+        readerTuning: {
+          ...sqliteTuning(),
+          cacheSizeKb: sqliteSize("T3_SQLITE_READER_CACHE_SIZE_KB", 65536, 2147483647),
+        },
         // A slow disk then delays writes instead of freezing every client.
         writerWorker: true,
         spanAttributes: {
