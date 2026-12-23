@@ -23,6 +23,24 @@ import * as ServerOwnership from "../serverOwnership.ts";
 
 const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
 
+// Reject malformed or overflowing values before interpolating into PRAGMA statements.
+const sqliteSize = (name: string, fallback: number, max: number): number => {
+  const value = process.env[name];
+  if (value === undefined) return fallback;
+  if (
+    !/^(0|[1-9]\d*)$/.test(value) ||
+    !Number.isSafeInteger(Number(value)) ||
+    Number(value) > max
+  ) {
+    throw new Error(`${name} must be a non-negative integer no greater than ${max}`);
+  }
+  return Number(value);
+};
+const sqliteTuning = () => ({
+  cacheSizeKb: sqliteSize("T3_SQLITE_CACHE_SIZE_KB", 262144, 2147483647),
+  mmapSizeBytes: sqliteSize("T3_SQLITE_MMAP_SIZE_BYTES", 1073741824, Number.MAX_SAFE_INTEGER),
+});
+
 export const SqliteClientLayer = Context.Reference<typeof NodeSqliteClient.layer>(
   "t3/persistence/Sqlite/SqliteClientLayer",
   { defaultValue: () => NodeSqliteClient.layer },
@@ -79,6 +97,10 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      const { cacheSizeKb, mmapSizeBytes } = sqliteTuning();
+      // SQLite interprets negative cache_size as KiB; zero disables the page cache budget.
+      yield* sql.unsafe(`PRAGMA cache_size = ${-cacheSizeKb};`);
+      yield* sql.unsafe(`PRAGMA mmap_size = ${mmapSizeBytes};`);
       // CLI and server write from separate processes; wait rather than fail with SQLITE_BUSY.
       yield* sql`PRAGMA busy_timeout = 15000;`;
       const { latest } = yield* checkMigrations();
@@ -148,6 +170,7 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
       sqliteClientLayer({
         filename: dbPath,
         readerWorker: true,
+        readerTuning: sqliteTuning(),
         // A slow disk then delays writes instead of freezing every client.
         writerWorker: true,
         spanAttributes: {
