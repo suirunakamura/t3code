@@ -39,6 +39,16 @@ export interface ProjectionMaintenanceV2Shape {
       readonly truncatedTurnItemCount: number;
       readonly truncatedEventCount: number;
       readonly reclaimableBytes: number;
+      /** Newest event sequence when the pass started. */
+      readonly headSequence: number;
+      /** Sequence the log is pruned through after this pass. */
+      readonly prunedThrough: number;
+      /** Events newer than prunedThrough, still retained. */
+      readonly retainedEvents: number;
+      /** Events past their retention that this pass could not prune (projections lagging). */
+      readonly backlogEvents: number;
+      /** True when expired events remain, so the caller should come back sooner. */
+      readonly hasMoreExpired: boolean;
     },
     ProjectionMaintenanceError
   >;
@@ -60,8 +70,9 @@ export class ProjectionMaintenanceV2 extends Context.Service<
 const RETAINED_EVENT_HISTORY = Duration.days(1);
 // Keep recent tool outputs for 7 days; older terminal payloads are stripped to bound DB growth.
 const RETAINED_TOOL_OUTPUT_HISTORY = Duration.days(7);
-// Small pages bound work on the reader worker and synchronous fallback.
-const PAGE_SIZE = 50;
+// Small pages bound work on the reader worker and synchronous fallback. 200 rows is still a
+// short write transaction (well under busy_timeout) and quarters the per-page overhead.
+const PAGE_SIZE = 200;
 const TRUNCATE_BATCH_SIZE = 200;
 const REFERENCE_SCAN_WINDOW = 1000;
 const HEAD_SCAN_STREAMS = 500;
@@ -956,12 +967,17 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const head = bounds[0]?.sequence ?? 0;
 
         let deletedEventCount = 0;
+        let prunedThroughAfter = prunedThrough;
+        let backlogEvents = 0;
         const markIsDue =
           mark !== undefined &&
           DateTime.toEpochMillis(now) - Date.parse(mark.updated_at) >=
             Duration.toMillis(RETAINED_EVENT_HISTORY);
         if (mark !== undefined && markIsDue) {
           const throughSequence = Math.max(Math.min(mark.last_sequence, projected), prunedThrough);
+          prunedThroughAfter = throughSequence;
+          // Expired by age but not yet covered by projections: they stay for the next pass.
+          backlogEvents = Math.max(0, mark.last_sequence - throughSequence);
           if (throughSequence > prunedThrough) {
             // Publish the boundary first so resuming clients take a snapshot, never a partial replay.
             yield* writeMetadata(EVENT_LOG_PRUNED_THROUGH, throughSequence, now);
@@ -989,9 +1005,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           yield* writeMetadata(LEGACY_RECEIPTS_THROUGH, legacy.legacyReceiptsThrough, now);
         }
 
-        const cutoffIso = new Date(
-          DateTime.toEpochMillis(now) - Duration.toMillis(RETAINED_TOOL_OUTPUT_HISTORY),
-        ).toISOString();
+        const cutoffIso = DateTime.formatIso(
+          DateTime.subtract(now, { milliseconds: Duration.toMillis(RETAINED_TOOL_OUTPUT_HISTORY) }),
+        );
         const truncated = yield* truncateStaleTurnItemPayloads(
           cutoffIso,
           offline ? Effect.void : betweenPages,
@@ -1009,6 +1025,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           truncatedTurnItemCount: truncated.truncatedTurnItemCount,
           truncatedEventCount: truncated.truncatedEventCount,
           reclaimableBytes,
+          headSequence: head,
+          prunedThrough: prunedThroughAfter,
+          retainedEvents: Math.max(0, head - prunedThroughAfter),
+          backlogEvents,
+          hasMoreExpired: backlogEvents > 0,
         };
       },
       Effect.mapError(

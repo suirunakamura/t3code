@@ -24,6 +24,14 @@ import { forkParked } from "../serverActivation.ts";
 const RECLAIM_PAGES_PER_PASS = 1024;
 const RECLAIM_BATCH_SIZE = 4;
 const COMPACTION_INTERVAL = Duration.hours(6);
+// Events arrive at about a million a day, so a six-hour gap lets the backlog outgrow the pruner.
+// While a pass reports a backlog or deletes a large batch, come back sooner and run at a higher
+// (still gentle) duty cycle so foreground writes stay fast.
+const CATCH_UP_INTERVAL = Duration.hours(1);
+const CATCH_UP_DELETED_EVENTS = 100_000;
+// Sleep this many times the work time after each page: 9 is a 10% duty, 4 is 20%.
+const NORMAL_REST_FACTOR = 9;
+const CATCH_UP_REST_FACTOR = 4;
 
 export class DatabaseStorage extends Context.Service<
   DatabaseStorage,
@@ -161,18 +169,33 @@ const make = Effect.gen(function* () {
   // so restarting does not trigger another scan before the six-hour interval.
   // Versioned: a stamp from before passes purged deleted threads or stripped >7d tool outputs must not delay the first pass.
   const compactedAtPath = path.join(path.dirname(config.dbPath), "compacted-at-v3");
+  let catchingUp = false;
   const compact = Effect.gen(function* () {
     let sliceStarted = yield* Clock.monotonicTimeNanos;
     const betweenPages = Effect.gen(function* () {
       const elapsed = (yield* Clock.monotonicTimeNanos) - sliceStarted;
       if (elapsed < 25_000_000n) return;
-      // Keep background maintenance at 10% duty, including pages that exceed the budget.
-      yield* Effect.sleep((Number(elapsed) / 1_000_000) * 9);
+      // Keep background maintenance at 10% duty (20% while catching up), including pages that
+      // exceed the budget.
+      const factor = catchingUp ? CATCH_UP_REST_FACTOR : NORMAL_REST_FACTOR;
+      yield* Effect.sleep((Number(elapsed) / 1_000_000) * factor);
       sliceStarted = yield* Clock.monotonicTimeNanos;
     });
     const result = yield* maintenance.pruneEventStore(betweenPages);
     const completedAt = yield* Clock.currentTimeMillis;
     yield* fs.writeFileString(compactedAtPath, String(completedAt)).pipe(Effect.ignore);
+    catchingUp = result.hasMoreExpired || result.deletedEventCount >= CATCH_UP_DELETED_EVENTS;
+    yield* Effect.logInfo("Orchestration history compaction lag", {
+      backlogEvents: result.backlogEvents,
+      hasMoreExpired: result.hasMoreExpired,
+      deletedEventCount: result.deletedEventCount,
+      truncatedTurnItemCount: result.truncatedTurnItemCount,
+      reclaimableBytes: result.reclaimableBytes,
+      headSequence: result.headSequence,
+      prunedThrough: result.prunedThrough,
+      retainedEvents: result.retainedEvents,
+      nextPassInHours: Duration.toHours(catchingUp ? CATCH_UP_INTERVAL : COMPACTION_INTERVAL),
+    });
     if (
       result.deletedEventCount > 0 ||
       result.deletedReceiptCount > 0 ||
@@ -202,9 +225,15 @@ const make = Effect.gen(function* () {
   yield* forkParked(
     Effect.sleep(firstCompactionDelay).pipe(
       Effect.andThen(
-        compact.pipe(
-          Effect.andThen(publishStatus),
-          Effect.repeat(Schedule.spaced(COMPACTION_INTERVAL)),
+        Effect.forever(
+          compact.pipe(
+            Effect.andThen(publishStatus),
+            Effect.andThen(
+              Effect.suspend(() =>
+                Effect.sleep(catchingUp ? CATCH_UP_INTERVAL : COMPACTION_INTERVAL),
+              ),
+            ),
+          ),
         ),
       ),
     ),
