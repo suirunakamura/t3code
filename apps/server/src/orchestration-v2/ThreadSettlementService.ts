@@ -562,14 +562,6 @@ export const make = Effect.gen(function* () {
         }),
       { concurrency: 8, discard: true },
     );
-    if (mergedPullRequest !== null) {
-      // Invalidate checkout caches on merge; cached open branches would delay settlement beyond this sweep.
-      const cwds = [...new Set(lookupCwdByThreadId.values())];
-      yield* Effect.forEach(cwds, (cwd) => git.invalidateStatus(cwd), {
-        concurrency: 8,
-        discard: true,
-      });
-    }
     const lookupKey = (thread: (typeof lookupCandidates)[number]) => {
       const reference = thread.linkedPullRequest ?? thread.branchPullRequest;
       if (reference != null) {
@@ -758,9 +750,11 @@ export const make = Effect.gen(function* () {
       return ownedByAnotherThread(fresh) ? undefined : fresh;
     });
 
-    // A merge, a shell close and a thread's own events read at once; only scheduled sweeps wait.
+    // Only a thread's own events read every branch at once. A merge sweeps every candidate like a
+    // scheduled sweep, so it takes the same turns: merges arrive minutes apart and one full read of
+    // thousands of idle branches is thousands of git processes. Linked pull requests are not paced.
     const scheduledLookups =
-      mergedPullRequest !== null || threadId !== undefined
+      threadId !== undefined
         ? null
         : noPullRequestRechecks.select(
             nowMs,
@@ -774,6 +768,24 @@ export const make = Effect.gen(function* () {
                 activityAtMs: Math.max(...group.map(threadActivityAtMs)),
               })),
           );
+
+    if (mergedPullRequest !== null && scheduledLookups !== null) {
+      // Cached open branches would delay settlement beyond this sweep. Only the branches read below.
+      const cwds = new Set<string>();
+      for (const [key, group] of groups) {
+        const cwd = lookupCwdByThreadId.get(group[0]!.id);
+        if (
+          cwd !== undefined &&
+          (scheduledLookups.has(key) || group.some((member) => deferred.has(member.id)))
+        ) {
+          cwds.add(cwd);
+        }
+      }
+      yield* Effect.forEach(cwds, (cwd) => git.invalidateStatus(cwd), {
+        concurrency: 8,
+        discard: true,
+      });
+    }
 
     const settleDeferred = (group: ReadonlyArray<(typeof lookupCandidates)[number]>) =>
       Effect.forEach(
