@@ -2336,6 +2336,22 @@ export const layer: Layer.Layer<
               // Tool lifecycles commit as worker mutations. Waiting on the stream's
               // earlier items here also keeps starts and completions in order.
               if (event.type === "node.updated" && event.node.kind === "tool_call") return false;
+              // The completed-assistant delivery gate runs an external process (seconds on a cold
+              // start); keep it outside the shared SQLite writer transaction. Conditions mirror
+              // the gated branches in ProviderEventIngestor.
+              if (
+                event.type === "message.updated" &&
+                event.message.role === "assistant" &&
+                !event.message.streaming
+              )
+                return false;
+              if (
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "assistant_message" &&
+                !event.turnItem.streaming &&
+                event.turnItem.status === "completed"
+              )
+                return false;
               if (event.type === "turn_item.updated") {
                 if (
                   processBoundToolCallTypes.has(event.turnItem.type) &&
