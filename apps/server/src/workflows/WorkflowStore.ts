@@ -937,7 +937,7 @@ export const make = Effect.gen(function* () {
       yield* sql`
         UPDATE workflow_runs
         SET ready_at = COALESCE(ready_at, ${at})
-        WHERE run_id = ${runId}
+        WHERE run_id = ${runId} AND submitted_at IS NOT NULL
       `.pipe(Effect.orDie);
     }),
     runStatus: Effect.fn("WorkflowStore.runStatus")(function* (runId, status, detail) {
@@ -1136,8 +1136,10 @@ export const make = Effect.gen(function* () {
         ON CONFLICT (run_id, name) DO UPDATE
         SET status = 'running', attempts = attempts + 1, detail = NULL, ended_at = NULL,
             result_json = NULL, said = NULL,
-            submitted_at = COALESCE(workflow_steps.submitted_at, excluded.submitted_at),
-            ready_at = excluded.ready_at,
+            ready_at = CASE
+              WHEN workflow_steps.submitted_at IS NOT NULL THEN excluded.ready_at
+              ELSE workflow_steps.ready_at
+            END,
             started_at = excluded.started_at
         RETURNING attempts
       `.pipe(
