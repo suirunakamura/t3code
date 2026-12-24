@@ -120,6 +120,16 @@ function uptimeMs(): number | undefined {
   }
 }
 
+// Effect 4.2's TestClock has no type tag. Its timers and elapsed time must advance together.
+const turnUptime = Effect.clockWith((clock): Effect.Effect<number | undefined> =>
+  "adjust" in clock &&
+  typeof clock.adjust === "function" &&
+  "setTime" in clock &&
+  typeof clock.setTime === "function"
+    ? clock.currentTimeMillis
+    : Effect.sync(uptimeMs),
+);
+
 /** What the engine needs to see one turn of an agent step through to its end. */
 export const TurnWatch = Schema.Struct({
   agent: Schema.Struct({
@@ -166,7 +176,7 @@ export const settleTurn = Effect.fn("workflow.agent.settle")(function* ({
     const limit = Duration.millis(watch.timeoutMs);
     const start = watch.startedClock;
     for (;;) {
-      const now = start?.processId === processId ? uptimeMs() : undefined;
+      const now = start?.processId === processId ? yield* turnUptime : undefined;
       const elapsed =
         start !== undefined && now !== undefined && now >= start.uptimeMs
           ? now - start.uptimeMs
@@ -302,14 +312,17 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
             turn.turnId,
           ),
         ),
-        Effect.zipWith(Clock.currentTimeMillis, (turn, startedAt): AgentTurn => {
-          const uptime = timeoutMs === undefined ? undefined : uptimeMs();
-          return {
-            ...turn,
-            startedAt,
-            startedClock: uptime === undefined ? undefined : { processId, uptimeMs: uptime },
-          };
-        }),
+        Effect.zipWith(
+          Effect.gen(function* () {
+            const startedAt = yield* Clock.currentTimeMillis;
+            const uptime = timeoutMs === undefined ? undefined : yield* turnUptime;
+            return {
+              startedAt,
+              startedClock: uptime === undefined ? undefined : { processId, uptimeMs: uptime },
+            };
+          }),
+          (turn, timing): AgentTurn => ({ ...turn, ...timing }),
+        ),
         // No machine, no project, no link: for a step that takes failure as an answer, that is one.
         onFailure === "pause"
           ? identity
