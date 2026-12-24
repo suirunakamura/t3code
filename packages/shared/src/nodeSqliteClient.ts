@@ -1542,7 +1542,12 @@ const startCheckpointWorker = Effect.fnUntraced(function* (
   };
   worker.on(
     "message",
-    (message: CheckpointSample | CheckpointChecked | { readonly type?: unknown; readonly message?: unknown }) => {
+    (
+      message:
+        | CheckpointSample
+        | CheckpointChecked
+        | { readonly type?: unknown; readonly message?: unknown },
+    ) => {
       if (message?.type === "checkpoint") {
         const sample = message as CheckpointSample;
         onCheckpoint?.(sample);
