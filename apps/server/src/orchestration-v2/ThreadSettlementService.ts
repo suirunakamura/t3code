@@ -813,7 +813,7 @@ export const make = Effect.gen(function* () {
               Effect.logWarning("automatic thread settlement skipped", {
                 threadIds: group.map((thread) => thread.id),
                 cause: Cause.pretty(cause),
-              }).pipe(Effect.andThen(settleDeferred(group))),
+              }),
           ),
         ),
       { concurrency: 8, discard: true },
