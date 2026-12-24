@@ -957,6 +957,12 @@ interface CheckpointSample {
   readonly checkpointedAfter: number;
 }
 
+interface CheckpointChecked {
+  readonly type: "checked";
+  readonly log: number;
+  readonly checkpointed: number;
+}
+
 // Calls the tracer directly: the span carries the worker's own start and end, so a busy event
 // loop that delivers the message late does not move or stretch it. It has no db.system.name,
 // which would subject short checkpoints to routine SQL span sampling.
@@ -1491,6 +1497,7 @@ const sqliteVersion = () => {
 const startCheckpointWorker = Effect.fnUntraced(function* (
   filename: string,
   onCheckpoint?: (sample: CheckpointSample) => void,
+  onChecked?: (sample: CheckpointChecked) => void,
 ) {
   const warn = (reason: string) =>
     Effect.logWarning("SQLite checkpoint worker unavailable; the writer checkpoints its own WAL", {
@@ -1535,11 +1542,13 @@ const startCheckpointWorker = Effect.fnUntraced(function* (
   };
   worker.on(
     "message",
-    (message: CheckpointSample | { readonly type?: unknown; readonly message?: unknown }) => {
+    (message: CheckpointSample | CheckpointChecked | { readonly type?: unknown; readonly message?: unknown }) => {
       if (message?.type === "checkpoint") {
         const sample = message as CheckpointSample;
         onCheckpoint?.(sample);
         runFork(recordCheckpoint(sample, fullfsync));
+      } else if (message?.type === "checked") {
+        onChecked?.(message as CheckpointChecked);
       } else if (message && "message" in message && message.type === "failed") {
         stop(String(message.message));
       }
@@ -1835,11 +1844,17 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(options.filename, (sample) => {
-      writerWindow?.recordCheckpoint(sample);
-      if (healthEnabled)
-        uncheckpointedFrames = Math.max(0, sample.logAfter - sample.checkpointedAfter);
-    });
+    checkpointAfterWrite = yield* startCheckpointWorker(
+      options.filename,
+      (sample) => {
+        writerWindow?.recordCheckpoint(sample);
+        if (healthEnabled)
+          uncheckpointedFrames = Math.max(0, sample.logAfter - sample.checkpointedAfter);
+      },
+      (sample) => {
+        if (healthEnabled) uncheckpointedFrames = Math.max(0, sample.log - sample.checkpointed);
+      },
+    );
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
         `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
