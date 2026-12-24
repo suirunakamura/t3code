@@ -1030,6 +1030,7 @@ interface WriterWindowSnapshot {
   readonly checkpointBusyCount: number;
   readonly exceeded: ReadonlyArray<WindowExceededEntry>;
   readonly exceededTruncated: number;
+  readonly exceededTruncatedByKind: Readonly<Record<WindowExceededKind, number>>;
 }
 
 const nowWallMs = () => {
@@ -1059,8 +1060,13 @@ const makeWriterWindowAccumulator = (version: string) => {
   let checkpointSumMs = 0;
   let checkpointMaxMs = 0;
   let checkpointBusyCount = 0;
-  let exceeded: WindowExceededEntry[] = [];
-  let exceededByKind: Record<WindowExceededKind, number> = {
+  let exceededByKind: Record<WindowExceededKind, WindowExceededEntry[]> = {
+    writer_hold: [],
+    reader_hold: [],
+    writer_wait: [],
+    reader_wait: [],
+  };
+  let exceededTruncatedByKind: Record<WindowExceededKind, number> = {
     writer_hold: 0,
     reader_hold: 0,
     writer_wait: 0,
@@ -1068,12 +1074,28 @@ const makeWriterWindowAccumulator = (version: string) => {
   };
   let exceededTruncated = 0;
 
+  const entryMetric = (entry: WindowExceededEntry) => entry.hold_ms ?? entry.lock_wait_ms ?? 0;
+
+  // Keep the slowest WINDOW_EXCEEDED_PER_KIND_MAX entries per kind so tail stalls are never dropped.
   const pushExceeded = (entry: WindowExceededEntry) => {
-    if (exceededByKind[entry.kind] < WINDOW_EXCEEDED_PER_KIND_MAX) {
-      exceededByKind[entry.kind] += 1;
-      exceeded.push(entry);
-    } else {
-      exceededTruncated += 1;
+    const bucket = exceededByKind[entry.kind];
+    if (bucket.length < WINDOW_EXCEEDED_PER_KIND_MAX) {
+      bucket.push(entry);
+      return;
+    }
+    exceededTruncated += 1;
+    exceededTruncatedByKind[entry.kind] += 1;
+    let minIdx = 0;
+    let minVal = entryMetric(bucket[0]!);
+    for (let i = 1; i < bucket.length; i++) {
+      const val = entryMetric(bucket[i]!);
+      if (val < minVal) {
+        minVal = val;
+        minIdx = i;
+      }
+    }
+    if (entryMetric(entry) > minVal) {
+      bucket[minIdx] = entry;
     }
   };
 
@@ -1174,6 +1196,12 @@ const makeWriterWindowAccumulator = (version: string) => {
     },
     takeSnapshot(): WriterWindowSnapshot | undefined {
       const endMs = nowWallMs();
+      const exceeded = [
+        ...exceededByKind.writer_hold,
+        ...exceededByKind.reader_hold,
+        ...exceededByKind.writer_wait,
+        ...exceededByKind.reader_wait,
+      ].sort((a, b) => entryMetric(b) - entryMetric(a));
       const hasData =
         writerAcquireCount > 0 ||
         writerCount > 0 ||
@@ -1208,6 +1236,7 @@ const makeWriterWindowAccumulator = (version: string) => {
         checkpointBusyCount,
         exceeded,
         exceededTruncated,
+        exceededTruncatedByKind: { ...exceededTruncatedByKind },
       };
       startMs = endMs;
       writerAcquireCount = 0;
@@ -1230,8 +1259,13 @@ const makeWriterWindowAccumulator = (version: string) => {
       checkpointSumMs = 0;
       checkpointMaxMs = 0;
       checkpointBusyCount = 0;
-      exceeded = [];
       exceededByKind = {
+        writer_hold: [],
+        reader_hold: [],
+        writer_wait: [],
+        reader_wait: [],
+      };
+      exceededTruncatedByKind = {
         writer_hold: 0,
         reader_hold: 0,
         writer_wait: 0,
@@ -1277,6 +1311,22 @@ const recordWriterWindow = Effect.fnUntraced(function* (
   span.attribute("db.window.checkpoint_count", snapshot.checkpointCount);
   span.attribute("db.window.checkpoint_busy_count", snapshot.checkpointBusyCount);
   span.attribute("db.window.exceeded_truncated", snapshot.exceededTruncated);
+  span.attribute(
+    "db.window.exceeded_truncated.writer_hold",
+    snapshot.exceededTruncatedByKind.writer_hold,
+  );
+  span.attribute(
+    "db.window.exceeded_truncated.reader_hold",
+    snapshot.exceededTruncatedByKind.reader_hold,
+  );
+  span.attribute(
+    "db.window.exceeded_truncated.writer_wait",
+    snapshot.exceededTruncatedByKind.writer_wait,
+  );
+  span.attribute(
+    "db.window.exceeded_truncated.reader_wait",
+    snapshot.exceededTruncatedByKind.reader_wait,
+  );
   if (timingEnabled) {
     span.attribute("db.window.start_ms", snapshot.startMs);
     span.attribute("db.window.end_ms", snapshot.endMs);
