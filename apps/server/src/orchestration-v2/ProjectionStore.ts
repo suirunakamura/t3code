@@ -3210,12 +3210,9 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
               const payloadJson = yield* encodeRunPayload(event.payload);
               const payload = parseEncodedPayload(payloadJson);
               const requestedAt = stringField(payload, "requestedAt");
-              const readyAt =
-                event.payload.status === "starting" ||
-                event.payload.status === "running" ||
-                event.payload.status === "waiting"
-                  ? DateTime.formatIso(event.occurredAt)
-                  : null;
+              // Prerequisite readiness (e.g. prior run completion) is not emitted as a separate
+              // timestamp on run.updated; keep ready_at NULL (UNKNOWN) instead of conflating it
+              // with dispatch/start time and masking queue wait as 0.
               writes.push(sql`
               INSERT INTO orchestration_v2_projection_runs (
                 run_id,
@@ -3226,7 +3223,6 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 provider_thread_id,
                 status,
                 requested_at,
-                ready_at,
                 completed_at,
                 payload_json
               )
@@ -3239,7 +3235,6 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 ${event.payload.providerThreadId},
                 ${event.payload.status},
                 ${requestedAt},
-                ${readyAt},
                 ${nullableStringField(payload, "completedAt")},
                 ${payloadJson}
               )
@@ -3252,11 +3247,6 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 provider_thread_id = excluded.provider_thread_id,
                 status = excluded.status,
                 requested_at = excluded.requested_at,
-                ready_at = CASE
-                  WHEN orchestration_v2_projection_runs.status IN ('queued', 'preparing')
-                    THEN COALESCE(orchestration_v2_projection_runs.ready_at, excluded.ready_at)
-                  ELSE orchestration_v2_projection_runs.ready_at
-                END,
                 completed_at = excluded.completed_at,
                 payload_json = ${keepRecordedRunOutput(
                   keepRecordedRunField(

@@ -266,6 +266,7 @@ export class WorkflowStore extends Context.Service<
       readonly parent?: RunParent | undefined;
     }) => Effect.Effect<void>;
     readonly runReady: (runId: string) => Effect.Effect<void>;
+    readonly runBodyStarted: (runId: string) => Effect.Effect<void>;
     readonly runStatus: (
       runId: string,
       status: "running" | "waiting",
@@ -940,6 +941,15 @@ export const make = Effect.gen(function* () {
         WHERE run_id = ${runId} AND submitted_at IS NOT NULL
       `.pipe(Effect.orDie);
     }),
+    runBodyStarted: Effect.fn("WorkflowStore.runBodyStarted")(function* (runId) {
+      const at = yield* now;
+      yield* sql`
+        UPDATE workflow_runs
+        SET started_at = ${at}
+        WHERE run_id = ${runId} AND submitted_at IS NOT NULL AND ready_at IS NOT NULL
+          AND started_at = submitted_at
+      `.pipe(Effect.orDie);
+    }),
     runStatus: Effect.fn("WorkflowStore.runStatus")(function* (runId, status, detail) {
       const at = yield* now;
       yield* write(
@@ -1132,14 +1142,10 @@ export const make = Effect.gen(function* () {
       const at = yield* now;
       const rows = yield* sql<{ attempts: number | bigint }>`
         INSERT INTO workflow_steps (run_id, name, kind, status, attempts, submitted_at, ready_at, started_at)
-        VALUES (${runId}, ${name}, ${kind}, 'running', 1, ${at}, ${at}, ${at})
+        VALUES (${runId}, ${name}, ${kind}, 'running', 1, ${at}, NULL, ${at})
         ON CONFLICT (run_id, name) DO UPDATE
         SET status = 'running', attempts = attempts + 1, detail = NULL, ended_at = NULL,
             result_json = NULL, said = NULL,
-            ready_at = CASE
-              WHEN workflow_steps.submitted_at IS NOT NULL THEN excluded.ready_at
-              ELSE workflow_steps.ready_at
-            END,
             started_at = excluded.started_at
         RETURNING attempts
       `.pipe(
