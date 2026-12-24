@@ -1043,6 +1043,7 @@ const nowWallMs = () => {
 
 export interface SqliteHealthSnapshot {
   readonly walBytes: number;
+  readonly uncheckpointedFrames: number;
   readonly writerUtilization: number;
   readonly maxLockWaitMs: number;
 }
@@ -1743,20 +1744,27 @@ const make = Effect.fn("makeWithDatabase")(function* (
 
   const env = yield* HostProcess.Environment;
   const telemetryIntervalMs = isFileDatabase ? statsWindowMs(env.T3_SQLITE_STATS_WINDOW_MS) : 0;
-  const healthEnabled = isFileDatabase && options.writerWorker === true && !options.readonly;
+  const healthEnabled =
+    isFileDatabase &&
+    options.writerWorker === true &&
+    !options.readonly &&
+    env.T3_ADMISSION_CONTROL_ENABLED !== "0";
   const windowIntervalMs = telemetryIntervalMs || (healthEnabled ? STATS_WINDOW_DEFAULT_MS : 0);
   const windowVersion = env.T3CODE_VERSION ?? env.npm_package_version ?? "unknown";
   const writerWindow =
     windowIntervalMs > 0 ? makeWriterWindowAccumulator(windowVersion) : undefined;
+  let uncheckpointedFrames = 0;
   let healthWindowStart = nowWallMs();
   let healthHeldMs = 0;
   let healthActiveSince: number | undefined;
   let healthMaxWaitMs = 0;
   const healthAcquire = (at: number, wait: number) => {
+    if (!healthEnabled) return;
     healthActiveSince = at;
     healthMaxWaitMs = Math.max(healthMaxWaitMs, wait);
   };
   const healthRelease = (at: number) => {
+    if (!healthEnabled) return;
     if (healthActiveSince !== undefined) healthHeldMs += Math.max(0, at - healthActiveSince);
     healthActiveSince = undefined;
   };
@@ -1768,13 +1776,13 @@ const make = Effect.fn("makeWithDatabase")(function* (
       const now = nowWallMs();
       if (now - walCheckedAt >= 1_000 || now < walCheckedAt) {
         try {
-          cachedWalBytes = NodeFS.statSync(`${options.filename}-wal`).size;
+          cachedWalBytes = NodeFS.statSync(`${NodeFS.realpathSync(options.filename)}-wal`).size;
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code === "ENOENT") cachedWalBytes = 0;
         }
         walCheckedAt = now;
       }
-      return { walBytes: cachedWalBytes, ...lastHealth };
+      return { walBytes: cachedWalBytes, uncheckpointedFrames, ...lastHealth };
     };
     if (healthEnabled) healthSource = source;
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
@@ -1827,10 +1835,11 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(
-      options.filename,
-      writerWindow !== undefined ? (sample) => writerWindow.recordCheckpoint(sample) : undefined,
-    );
+    checkpointAfterWrite = yield* startCheckpointWorker(options.filename, (sample) => {
+      writerWindow?.recordCheckpoint(sample);
+      if (healthEnabled)
+        uncheckpointedFrames = Math.max(0, sample.logAfter - sample.checkpointedAfter);
+    });
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
         `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,

@@ -1375,6 +1375,7 @@ export const layer: Layer.Layer<
           attemptId: input.attempt.id,
           providerThreadId: input.providerThread.id,
         };
+        yield* admission;
         const eventSubscription =
           input.session.subscribeEvents === undefined
             ? { events: input.session.events, close: Effect.void }
@@ -2633,7 +2634,6 @@ export const layer: Layer.Layer<
         );
         // Install the consumer's finalizers before Stop can interrupt startup. Once we
         // submit the turn, the consumer must outlive the startup worker.
-        yield* admission;
         const prepared = yield* Effect.acquireUseRelease(
           Effect.forkDetach(consumeEvents, { startImmediately: true }),
           (providerEventFiber) =>
