@@ -74,6 +74,15 @@ const RETAINED_TOOL_OUTPUT_HISTORY = Duration.days(7);
 // short write transaction (well under busy_timeout) and quarters the per-page overhead.
 const PAGE_SIZE = 200;
 const TRUNCATE_BATCH_SIZE = 200;
+// Key span one truncation statement may read; LIMIT alone only bounds what it returns.
+const TRUNCATE_SCAN_WINDOW = 1000;
+// Turn items change in place, so no rowid is ever finished. A pass reads this many windows and the
+// next one resumes, wrapping around at the end.
+const TRUNCATE_TURN_ITEM_WINDOWS_PER_PASS = 100;
+// Events through this sequence hold no tool output that can still expire.
+const TOOL_OUTPUT_EVENTS_THROUGH = "tool-output-events-through";
+// Rowid the next turn item truncation pass resumes after.
+const TOOL_OUTPUT_TURN_ITEMS_CURSOR = "tool-output-turn-items-cursor";
 const REFERENCE_SCAN_WINDOW = 1000;
 const HEAD_SCAN_STREAMS = 500;
 // Bounds how long one purge statement holds the writer: on a real database a 500-row batch of
@@ -835,14 +844,32 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
     const truncateStaleTurnItemPayloads = Effect.fnUntraced(function* (
       cutoffIso: string,
       betweenPages: Effect.Effect<void>,
+      options: {
+        readonly offline: boolean;
+        readonly eventsThrough: number;
+        readonly turnItemsCursor: number;
+        readonly head: number;
+        readonly now: DateTime.Utc;
+      },
     ) {
       let truncatedTurnItemCount = 0;
-      let afterRowid = 0;
-      while (true) {
+      const bounds = yield* sql<{ readonly row_id: number }>`
+        SELECT COALESCE(MAX(rowid), 0) AS row_id FROM orchestration_v2_projection_turn_items
+      `.pipe(NodeSqliteClient.readOnly);
+      const maxRowid = bounds[0]?.row_id ?? 0;
+      // An offline pass is a deliberate full compaction.
+      let afterRowid =
+        options.offline || options.turnItemsCursor >= maxRowid ? 0 : options.turnItemsCursor;
+      const windowBudget = options.offline
+        ? Number.POSITIVE_INFINITY
+        : TRUNCATE_TURN_ITEM_WINDOWS_PER_PASS;
+      for (let windows = 0; afterRowid < maxRowid && windows < windowBudget; windows += 1) {
+        const windowEnd = Math.min(afterRowid + TRUNCATE_SCAN_WINDOW, maxRowid);
         const rows = yield* sql<{ readonly rowid: number; readonly type: string }>`
           SELECT rowid, type
-          FROM orchestration_v2_projection_turn_items
+          FROM orchestration_v2_projection_turn_items NOT INDEXED
           WHERE rowid > ${afterRowid}
+            AND rowid <= ${windowEnd}
             AND type IN ('command_execution', 'dynamic_tool', 'file_search', 'web_search')
             AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
             AND inline_work_output = 0
@@ -855,7 +882,6 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           ORDER BY rowid
           LIMIT ${TRUNCATE_BATCH_SIZE}
         `.pipe(NodeSqliteClient.readOnly);
-        if (rows.length === 0) break;
         const outputRowids = rows
           .filter((row) => row.type === "command_execution" || row.type === "dynamic_tool")
           .map((row) => row.rowid);
@@ -878,18 +904,39 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           `;
           truncatedTurnItemCount += resultsRowids.length;
         }
+        // A full page may leave matches behind in the same window.
+        afterRowid = rows.length < TRUNCATE_BATCH_SIZE ? windowEnd : rows.at(-1)!.rowid;
         yield* betweenPages;
-        if (rows.length < TRUNCATE_BATCH_SIZE) break;
-        afterRowid = rows.at(-1)!.rowid;
       }
+      yield* writeMetadata(
+        TOOL_OUTPUT_TURN_ITEMS_CURSOR,
+        afterRowid >= maxRowid ? 0 : afterRowid,
+        options.now,
+      );
 
       let truncatedEventCount = 0;
-      let afterSequence = 0;
-      while (true) {
+      let afterSequence = options.eventsThrough;
+      while (afterSequence < options.head) {
+        let windowEnd = Math.min(afterSequence + TRUNCATE_SCAN_WINDOW, options.head);
+        // Stop before the first candidate still too new, so the stored cursor never passes a row
+        // that can still expire. An older-stamped row behind it waits until that one expires.
+        const fresh = yield* sql<{ readonly sequence: number | null }>`
+          SELECT MIN(sequence) AS sequence
+          FROM orchestration_events NOT INDEXED
+          WHERE sequence > ${afterSequence}
+            AND sequence <= ${windowEnd}
+            AND application_event_version = 2
+            AND aggregate_kind = 'thread'
+            AND event_type = 'turn-item.updated'
+            AND occurred_at >= ${cutoffIso}
+        `.pipe(NodeSqliteClient.readOnly);
+        const firstFresh = fresh[0]?.sequence ?? null;
+        if (firstFresh !== null) windowEnd = firstFresh - 1;
         const rows = yield* sql<{ readonly sequence: number; readonly item_type: string }>`
           SELECT sequence, json_extract(payload_json, '$.type') AS item_type
-          FROM orchestration_events
+          FROM orchestration_events NOT INDEXED
           WHERE sequence > ${afterSequence}
+            AND sequence <= ${windowEnd}
             AND application_event_version = 2
             AND aggregate_kind = 'thread'
             AND event_type = 'turn-item.updated'
@@ -904,7 +951,6 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           ORDER BY sequence
           LIMIT ${TRUNCATE_BATCH_SIZE}
         `.pipe(NodeSqliteClient.readOnly);
-        if (rows.length === 0) break;
         const outputSequences = rows
           .filter(
             (row) => row.item_type === "command_execution" || row.item_type === "dynamic_tool",
@@ -929,9 +975,15 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           `;
           truncatedEventCount += resultsSequences.length;
         }
+        const pageFull = rows.length === TRUNCATE_BATCH_SIZE;
+        const nextSequence = pageFull ? rows.at(-1)!.sequence : windowEnd;
+        // Saved per page, so an interrupted first pass does not start over.
+        if (nextSequence > afterSequence) {
+          yield* writeMetadata(TOOL_OUTPUT_EVENTS_THROUGH, nextSequence, options.now);
+        }
+        afterSequence = nextSequence;
         yield* betweenPages;
-        if (rows.length < TRUNCATE_BATCH_SIZE) break;
-        afterSequence = rows.at(-1)!.sequence;
+        if (firstFresh !== null && !pageFull) break;
       }
 
       return { truncatedTurnItemCount, truncatedEventCount };
@@ -951,7 +1003,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           FROM orchestration_v2_projection_metadata
           WHERE projection_name IN (
             'thread-projections', ${EVENT_LOG_PRUNE_MARK}, ${EVENT_LOG_PRUNED_THROUGH},
-            ${LEGACY_RECEIPTS_THROUGH}
+            ${LEGACY_RECEIPTS_THROUGH}, ${TOOL_OUTPUT_EVENTS_THROUGH},
+            ${TOOL_OUTPUT_TURN_ITEMS_CURSOR}
           )
         `.pipe(NodeSqliteClient.readOnly);
         const read = (name: string) => metadata.find((row) => row.projection_name === name);
@@ -1016,6 +1069,13 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const truncated = yield* truncateStaleTurnItemPayloads(
           cutoffIso,
           offline ? Effect.void : betweenPages,
+          {
+            offline,
+            eventsThrough: read(TOOL_OUTPUT_EVENTS_THROUGH)?.last_sequence ?? 0,
+            turnItemsCursor: read(TOOL_OUTPUT_TURN_ITEMS_CURSOR)?.last_sequence ?? 0,
+            head,
+            now,
+          },
         );
 
         const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
