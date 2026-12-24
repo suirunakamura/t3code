@@ -929,8 +929,9 @@ interface CheckpointSample {
 // which would subject short checkpoints to routine SQL span sampling.
 const recordCheckpoint = Effect.fnUntraced(function* (sample: CheckpointSample, fullfsync: boolean) {
   if (!(yield* References.TracerEnabled)) return;
+  const timingEnabled = yield* References.TracerTimingEnabled;
   const tracer = yield* Effect.tracer;
-  const startTime = BigInt(sample.startedAtMs) * 1_000_000n;
+  const startTime = timingEnabled ? BigInt(sample.startedAtMs) * 1_000_000n : 0n;
   const span = tracer.span({
     name: "sqlite.wal_checkpoint",
     parent: Option.none(),
@@ -941,7 +942,9 @@ const recordCheckpoint = Effect.fnUntraced(function* (sample: CheckpointSample, 
     root: true,
     sampled: !LogLevel.isGreaterThan(yield* Tracer.MinimumTraceLevel, "Info"),
   });
-  span.attribute("db.checkpoint_ms", Number(sample.durationNs) / 1_000_000);
+  if (timingEnabled) {
+    span.attribute("db.checkpoint_ms", Number(sample.durationNs) / 1_000_000);
+  }
   span.attribute("db.checkpoint_force", sample.force);
   span.attribute("db.checkpoint_busy", sample.busy);
   span.attribute("db.wal_log_before", sample.logBefore);
@@ -949,7 +952,7 @@ const recordCheckpoint = Effect.fnUntraced(function* (sample: CheckpointSample, 
   span.attribute("db.wal_log_after", sample.logAfter);
   span.attribute("db.wal_checkpointed_after", sample.checkpointedAfter);
   span.attribute("db.checkpoint_fullfsync", fullfsync);
-  span.end(startTime + sample.durationNs, Exit.void);
+  span.end(timingEnabled ? startTime + sample.durationNs : 0n, Exit.void);
 });
 
 const checkpointWorkerSource = `
