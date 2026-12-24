@@ -12406,7 +12406,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_resuming_message_at
-            FROM orchestration_v2_projection_threads t
+            FROM ${threadId === undefined ? sql`orchestration_v2_projection_threads AS t` : sql`orchestration_v2_projection_threads t`}
             LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
               SELECT latest.run_id FROM orchestration_v2_projection_runs latest
               WHERE latest.thread_id = t.thread_id
@@ -12500,7 +12500,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                       )
                   )
               )
-            ORDER BY t.updated_at ASC, t.thread_id ASC
+            ${threadId === undefined ? sql`` : sql`ORDER BY t.updated_at ASC, t.thread_id ASC`}
           `;
             const threadIds = rows.map((row) => ThreadId.make(row.thread_id));
             return {
