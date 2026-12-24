@@ -12269,41 +12269,11 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
           row: SettlementThreadRow;
           candidate: ProjectionSettlementCandidate;
         }> = [];
-        let cursor: string | undefined;
-        while (true) {
-          const readPage = Effect.gen(function* () {
-            const rows = yield* sql<SettlementThreadRow>`
-            SELECT t.thread_id, t.updated_at, t.payload_json,
-              r.run_id AS latest_run_id,
-              r.status AS latest_run_status,
-              r.requested_at AS latest_run_requested_at,
-              json_extract(r.payload_json, '$.startedAt') AS latest_run_started_at,
-              r.completed_at AS latest_run_completed_at,
-              ${quietShellRunTools("r")} AS latest_run_quiet_tools_json,
-              (
-                SELECT message.updated_at
-                FROM orchestration_v2_projection_messages message
-                WHERE message.thread_id = t.thread_id AND message.role = 'user'
-                  AND NOT ${isIdleCompactionMessage("message")}
-                ORDER BY message.updated_at DESC, message.message_id DESC
-                LIMIT 1
-              ) AS latest_user_message_at,
-              (
-                SELECT message.updated_at
-                FROM orchestration_v2_projection_messages message
-                WHERE message.thread_id = t.thread_id AND message.role = 'user'
-                  AND NOT ${isIdleCompactionMessage("message")}
-                  AND (
-                    json_extract(message.payload_json, '$.createdBy') = 'user'
-                    OR (
-                      json_extract(message.payload_json, '$.createdBy') = 'agent'
-                      AND json_extract(message.payload_json, '$.creationSource') = 'mcp'
-                    )
-                  )
-                ORDER BY message.updated_at DESC, message.message_id DESC
-                LIMIT 1
-              ) AS latest_resuming_message_at
-            FROM orchestration_v2_projection_threads t ${threadId === undefined ? sql`INDEXED BY sqlite_autoindex_orchestration_v2_projection_threads_1` : sql``}
+        const candidateIds =
+          threadId === undefined
+            ? (yield* sql<{ readonly thread_id: string }>`
+            SELECT t.thread_id
+            FROM orchestration_v2_projection_threads t
             LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
               SELECT latest.run_id FROM orchestration_v2_projection_runs latest
               WHERE latest.thread_id = t.thread_id
@@ -12311,7 +12281,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
               ORDER BY latest.ordinal DESC, latest.run_id DESC
               LIMIT 1
             )
-            WHERE t.deleted_at IS NULL${threadId === undefined ? (cursor === undefined ? sql`` : sql` AND t.thread_id > ${cursor}`) : sql` AND t.thread_id = ${threadId}`}
+            WHERE t.deleted_at IS NULL
               AND t.archived_at IS NULL
               AND (
                 ${indexedField("$.settledOverride")} IS NULL
@@ -12397,7 +12367,140 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                       )
                   )
               )
-            ${threadId === undefined ? sql`ORDER BY t.thread_id LIMIT 500` : sql`ORDER BY t.updated_at ASC, t.thread_id ASC`}
+            ORDER BY t.updated_at ASC, t.thread_id ASC
+          `.pipe(Effect.withSpan("ProjectionStore.getSettlementCandidates.selectIds"))).map(
+                (row) => row.thread_id,
+              )
+            : [threadId];
+        for (let offset = 0; offset < candidateIds.length; offset += 500) {
+          const chunk = candidateIds.slice(offset, offset + 500);
+          const readPage = Effect.gen(function* () {
+            const rows = yield* sql<SettlementThreadRow>`
+            SELECT t.thread_id, t.updated_at, t.payload_json,
+              r.run_id AS latest_run_id,
+              r.status AS latest_run_status,
+              r.requested_at AS latest_run_requested_at,
+              json_extract(r.payload_json, '$.startedAt') AS latest_run_started_at,
+              r.completed_at AS latest_run_completed_at,
+              ${quietShellRunTools("r")} AS latest_run_quiet_tools_json,
+              (
+                SELECT message.updated_at
+                FROM orchestration_v2_projection_messages message
+                WHERE message.thread_id = t.thread_id AND message.role = 'user'
+                  AND NOT ${isIdleCompactionMessage("message")}
+                ORDER BY message.updated_at DESC, message.message_id DESC
+                LIMIT 1
+              ) AS latest_user_message_at,
+              (
+                SELECT message.updated_at
+                FROM orchestration_v2_projection_messages message
+                WHERE message.thread_id = t.thread_id AND message.role = 'user'
+                  AND NOT ${isIdleCompactionMessage("message")}
+                  AND (
+                    json_extract(message.payload_json, '$.createdBy') = 'user'
+                    OR (
+                      json_extract(message.payload_json, '$.createdBy') = 'agent'
+                      AND json_extract(message.payload_json, '$.creationSource') = 'mcp'
+                    )
+                  )
+                ORDER BY message.updated_at DESC, message.message_id DESC
+                LIMIT 1
+              ) AS latest_resuming_message_at
+            FROM orchestration_v2_projection_threads t
+            LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
+              SELECT latest.run_id FROM orchestration_v2_projection_runs latest
+              WHERE latest.thread_id = t.thread_id
+                AND NOT ${isSilentShellRun("latest")}
+              ORDER BY latest.ordinal DESC, latest.run_id DESC
+              LIMIT 1
+            )
+            WHERE t.deleted_at IS NULL${threadId === undefined ? sql` AND t.thread_id IN (SELECT value FROM json_each(${encodeIdList(chunk)}))` : sql` AND t.thread_id = ${threadId}`}
+              AND t.archived_at IS NULL
+              AND (
+                ${indexedField("$.settledOverride")} IS NULL
+                OR (
+                  ${indexedField("$.settledOverride")} = 'active'
+                  AND ${indexedField("$.snoozedUntil")} IS NOT NULL
+                )
+              )
+              AND ${indexedField("$.pinnedAt")} IS NULL
+              AND json_extract(t.payload_json, '$.autoSettleDisabledAt') IS NULL
+              AND (
+                ${indexedField("$.lineage.relationshipToParent")} IS NOT 'subagent'
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_threads parent
+                  WHERE parent.thread_id = ${indexedField("$.lineage.parentThreadId")}
+                    AND parent.deleted_at IS NULL
+                    AND parent.archived_at IS NULL
+                    AND json_extract(parent.payload_json, '$.settledOverride') IS NOT 'settled'
+                )
+                -- A pinned or long-lived parent may never settle, so a child also settles once
+                -- its own run has ended and its parent holds every result it produced. A
+                -- provider-native child has no run of its own; its task record carries its state.
+                OR (
+                  (
+                    r.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+                    OR (
+                      r.run_id IS NULL
+                      AND EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_subagents task
+                        WHERE task.child_thread_id = t.thread_id
+                      )
+                    )
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_subagents task
+                    WHERE task.child_thread_id = t.thread_id
+                      AND (
+                        (
+                          task.status NOT IN ('completed', 'failed', 'cancelled', 'interrupted')
+                          -- A native task that went idle with a completion time has reported back.
+                          AND NOT (
+                            task.origin = 'provider_native' AND task.status = 'idle'
+                            AND task.completed_at IS NOT NULL
+                          )
+                        )
+                        OR task.completion_delivery_state IN ('pending', 'claimed')
+                      )
+                  )
+                )
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs active
+                WHERE active.thread_id = t.thread_id
+                  AND active.status IN ('preparing', 'starting', 'running', 'waiting')
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runtime_requests request
+                WHERE request.thread_id = t.thread_id AND request.status = 'pending'
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_turn_items link
+                  INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
+                WHERE link.thread_id = t.thread_id
+                  AND link.type = 'link_request' AND link.status = 'waiting'
+                  -- linkCardStillAsks: once the user writes or a later run completes after the
+                  -- card, it stops asking.
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs later
+                    WHERE later.thread_id = t.thread_id AND later.status = 'completed'
+                      AND later.requested_at > COALESCE(
+                        json_extract(link.payload_json, '$.startedAt'), link.updated_at
+                      )
+                      AND NOT ${isSilentShellRun("later")}
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_messages message
+                    WHERE message.thread_id = t.thread_id AND message.role = 'user'
+                      AND json_extract(message.payload_json, '$.createdBy') = 'user'
+                      AND json_extract(message.payload_json, '$.scheduledTaskId') IS NULL
+                      AND NOT ${isIdleCompactionMessage("message")}
+                      AND message.updated_at > COALESCE(
+                        json_extract(link.payload_json, '$.startedAt'), link.updated_at
+                      )
+                  )
+              )
+            ORDER BY t.updated_at ASC, t.thread_id ASC
           `;
             const threadIds = rows.map((row) => ThreadId.make(row.thread_id));
             return {
@@ -12411,7 +12514,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
           const page = yield* (
             threadId === undefined ? sql.withTransaction(readPage) : readPage
           ).pipe(Effect.withSpan("ProjectionStore.getSettlementCandidates.sql"));
-          if (page.rows.length === 0) break;
+          if (page.rows.length === 0) continue;
           const decoded = yield* Effect.gen(function* () {
             const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
               yield* pendingBackgroundDataByThreadId(page);
@@ -12472,20 +12575,9 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
           }).pipe(Effect.withSpan("ProjectionStore.getSettlementCandidates.decode"));
           for (let i = 0; i < page.rows.length; i++)
             collected.push({ row: page.rows[i]!, candidate: decoded[i]! });
-          if (threadId !== undefined || page.rows.length < 500) break;
-          cursor = page.rows[page.rows.length - 1]!.thread_id;
         }
-        collected.sort((a, b) =>
-          a.row.updated_at < b.row.updated_at
-            ? -1
-            : a.row.updated_at > b.row.updated_at
-              ? 1
-              : a.row.thread_id < b.row.thread_id
-                ? -1
-                : a.row.thread_id > b.row.thread_id
-                  ? 1
-                  : 0,
-        );
+        const order = new Map(candidateIds.map((id, index) => [id, index]));
+        collected.sort((a, b) => order.get(a.row.thread_id)! - order.get(b.row.thread_id)!);
         return collected.map(({ candidate }) => candidate);
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
