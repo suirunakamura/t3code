@@ -11,6 +11,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { identity } from "effect/Function";
 import * as Layer from "effect/Layer";
+import * as LogLevel from "effect/LogLevel";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as References from "effect/References";
@@ -26,6 +27,8 @@ import * as Client from "effect/sql/SqlClient";
 import type { Borrower, Connection } from "effect/sql/SqlConnection";
 import { SqlError, classifySqliteError } from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
+
+import * as HostProcess from "./HostProcess.ts";
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name";
 
@@ -900,6 +903,58 @@ const CHECKPOINT_NOTIFY_MS = 50;
 // grows the WAL across passes until a quiet gap lets it reset.
 const WRITER_BACKSTOP_FRAMES = 20_000;
 
+// Opt-in overrides for diagnosing checkpoint stalls. Unset or invalid values keep the defaults.
+const checkpointFullfsync = (value: string | undefined) =>
+  !["0", "false", "off"].includes(value?.toLowerCase() ?? "");
+
+const checkpointMaxAgeMs = (value: string | undefined) => {
+  const ms = value !== undefined && /^\d+$/.test(value) ? Number(value) : 0;
+  return ms >= 1_000 && ms <= 3_600_000 ? ms : CHECKPOINT_MAX_AGE_MS;
+};
+
+interface CheckpointSample {
+  readonly type: "checkpoint";
+  readonly startedAtMs: number;
+  readonly durationNs: bigint;
+  readonly force: boolean;
+  readonly busy: number;
+  readonly logBefore: number;
+  readonly checkpointedBefore: number;
+  readonly logAfter: number;
+  readonly checkpointedAfter: number;
+}
+
+// Calls the tracer directly: the span carries the worker's own start and end, so a busy event
+// loop that delivers the message late does not move or stretch it. It has no db.system.name,
+// which would subject short checkpoints to routine SQL span sampling.
+const recordCheckpoint = Effect.fnUntraced(function* (sample: CheckpointSample, fullfsync: boolean) {
+  if (!(yield* References.TracerEnabled)) return;
+  const timingEnabled = yield* References.TracerTimingEnabled;
+  const tracer = yield* Effect.tracer;
+  const startTime = timingEnabled ? BigInt(sample.startedAtMs) * 1_000_000n : 0n;
+  const span = tracer.span({
+    name: "sqlite.wal_checkpoint",
+    parent: Option.none(),
+    annotations: Context.empty(),
+    links: [],
+    startTime,
+    kind: "internal",
+    root: true,
+    sampled: !LogLevel.isGreaterThan(yield* Tracer.MinimumTraceLevel, "Info"),
+  });
+  if (timingEnabled) {
+    span.attribute("db.checkpoint_ms", Number(sample.durationNs) / 1_000_000);
+  }
+  span.attribute("db.checkpoint_force", sample.force);
+  span.attribute("db.checkpoint_busy", sample.busy);
+  span.attribute("db.wal_log_before", sample.logBefore);
+  span.attribute("db.wal_checkpointed_before", sample.checkpointedBefore);
+  span.attribute("db.wal_log_after", sample.logAfter);
+  span.attribute("db.wal_checkpointed_after", sample.checkpointedAfter);
+  span.attribute("db.checkpoint_fullfsync", fullfsync);
+  span.end(timingEnabled ? startTime + sample.durationNs : 0n, Exit.void);
+});
+
 const checkpointWorkerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync } = require("node:sqlite");
@@ -913,7 +968,7 @@ const check = (force) => {
     db = new DatabaseSync(workerData.filename);
     db.exec("PRAGMA busy_timeout = 15000;");
     // macOS requires F_FULLFSYNC to flush the drive cache.
-    db.exec("PRAGMA checkpoint_fullfsync = ON;");
+    db.exec("PRAGMA checkpoint_fullfsync = " + (workerData.fullfsync ? "ON" : "OFF") + ";");
     frames = db.prepare("PRAGMA wal_checkpoint(NOOP)");
     passive = db.prepare("PRAGMA wal_checkpoint(PASSIVE)");
   }
@@ -924,8 +979,23 @@ const check = (force) => {
   const attempted = added >= workerData.frames || (force && state.log > state.checkpointed);
   if (attempted) {
     lastAttempt = state.log;
-    passive.get();
+    const before = state;
+    const startedAtMs = Date.now();
+    const startedNs = process.hrtime.bigint();
+    const result = passive.get();
+    const durationNs = process.hrtime.bigint() - startedNs;
     state = frames.get();
+    parentPort.postMessage({
+      type: "checkpoint",
+      startedAtMs,
+      durationNs,
+      force,
+      busy: result.busy,
+      logBefore: before.log,
+      checkpointedBefore: before.checkpointed,
+      logAfter: state.log,
+      checkpointedAfter: state.checkpointed,
+    });
     if (state.log >= 0 && state.log < lastAttempt) lastAttempt = 0;
   }
   const pending = state.busy || state.log > state.checkpointed;
@@ -970,6 +1040,9 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
     yield* warn(`SQLite ${version} has no NOOP checkpoint`);
     return undefined;
   }
+  const env = yield* HostProcess.Environment;
+  const fullfsync = checkpointFullfsync(env.T3_SQLITE_CHECKPOINT_FULLFSYNC);
+  const maxAgeMs = checkpointMaxAgeMs(env.T3_SQLITE_CHECKPOINT_MAX_AGE_MS);
   const started = Result.try(
     () =>
       new NodeWorkerThreads.Worker(checkpointWorkerSource, {
@@ -977,7 +1050,8 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
         workerData: {
           filename,
           frames: CHECKPOINT_FRAMES,
-          maxAgeMs: CHECKPOINT_MAX_AGE_MS,
+          maxAgeMs,
+          fullfsync,
         },
       }),
   );
@@ -994,9 +1068,16 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
     void worker.terminate();
     runFork(warn(reason));
   };
-  worker.on("message", (message: { readonly type?: unknown; readonly message?: unknown }) => {
-    if (message?.type === "failed") stop(String(message.message));
-  });
+  worker.on(
+    "message",
+    (message: CheckpointSample | { readonly type?: unknown; readonly message?: unknown }) => {
+      if (message?.type === "checkpoint") {
+        runFork(recordCheckpoint(message as CheckpointSample, fullfsync));
+      } else if (message && "message" in message && message.type === "failed") {
+        stop(String(message.message));
+      }
+    },
+  );
   worker.on("error", (cause) => stop(cause.message));
   worker.on("exit", (code) => stop(`exited with code ${code}`));
   // Attaching the "message" listener starts and re-refs the worker port, so unref after listeners are registered.
