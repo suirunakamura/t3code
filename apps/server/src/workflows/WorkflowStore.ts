@@ -265,6 +265,7 @@ export class WorkflowStore extends Context.Service<
       readonly input: Schema.Json;
       readonly parent?: RunParent | undefined;
     }) => Effect.Effect<void>;
+    readonly runReady: (runId: string) => Effect.Effect<void>;
     readonly runStatus: (
       runId: string,
       status: "running" | "waiting",
@@ -917,12 +918,12 @@ export const make = Effect.gen(function* () {
       const inserted = yield* sql`
           INSERT INTO workflow_runs (
             run_id, workflow, version, engine_tag, idempotency_key, title, status, input_json,
-            parent_run_id, parent_wait, started_at, updated_at
+            parent_run_id, parent_wait, submitted_at, started_at, updated_at
           ) VALUES (
             ${run.runId}, ${run.workflow}, ${run.version}, ${run.engineTag},
             ${run.idempotencyKey}, ${`${run.workflow} ${run.idempotencyKey}`}, 'running',
             ${jsonText(run.input)}, ${run.parent?.runId ?? null}, ${run.parent?.wait ?? null},
-            ${at}, ${at}
+            ${at}, ${at}, ${at}
           )
           ON CONFLICT DO NOTHING
           RETURNING run_id
@@ -930,6 +931,14 @@ export const make = Effect.gen(function* () {
       if (inserted.length === 0) return;
       yield* PubSub.publish(changes, run.runId);
       yield* tell(run.runId, run.runId, at, { type: "workflow.run_started" });
+    }),
+    runReady: Effect.fn("WorkflowStore.runReady")(function* (runId) {
+      const at = yield* now;
+      yield* sql`
+        UPDATE workflow_runs
+        SET ready_at = COALESCE(ready_at, ${at})
+        WHERE run_id = ${runId} AND submitted_at IS NOT NULL
+      `.pipe(Effect.orDie);
     }),
     runStatus: Effect.fn("WorkflowStore.runStatus")(function* (runId, status, detail) {
       const at = yield* now;
@@ -1122,11 +1131,16 @@ export const make = Effect.gen(function* () {
     stepStarted: Effect.fn("WorkflowStore.stepStarted")(function* (runId, name, kind) {
       const at = yield* now;
       const rows = yield* sql<{ attempts: number | bigint }>`
-        INSERT INTO workflow_steps (run_id, name, kind, status, attempts, started_at)
-        VALUES (${runId}, ${name}, ${kind}, 'running', 1, ${at})
+        INSERT INTO workflow_steps (run_id, name, kind, status, attempts, submitted_at, ready_at, started_at)
+        VALUES (${runId}, ${name}, ${kind}, 'running', 1, ${at}, ${at}, ${at})
         ON CONFLICT (run_id, name) DO UPDATE
         SET status = 'running', attempts = attempts + 1, detail = NULL, ended_at = NULL,
-            result_json = NULL, said = NULL, started_at = excluded.started_at
+            result_json = NULL, said = NULL,
+            ready_at = CASE
+              WHEN workflow_steps.submitted_at IS NOT NULL THEN excluded.ready_at
+              ELSE workflow_steps.ready_at
+            END,
+            started_at = excluded.started_at
         RETURNING attempts
       `.pipe(
         Effect.orDie,

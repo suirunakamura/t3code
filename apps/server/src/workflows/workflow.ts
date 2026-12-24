@@ -1129,6 +1129,7 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
         return { outcome: "stopped" as const, value: null };
       }
       const input = (yield* Effect.orDie(decodePayload(payload.input))) as never;
+      yield* store.runReady(runId);
       const body = definition.body(input, { id: runId });
       const outcome = yield* (
         definition.concurrency === undefined
