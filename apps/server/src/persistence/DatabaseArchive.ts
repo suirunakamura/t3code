@@ -523,8 +523,16 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
         // Verify the end state instead: no target rows remain, and no non-target row changed.
         // Violations that already exist are unrelated to this archive; only new ones fail it.
         const violationKey = (v: Record<string, unknown>) => JSON.stringify(v);
-        const violationsBefore = new Set(
-          (yield* sql<Record<string, unknown>>`PRAGMA foreign_key_check`).map(violationKey),
+        const countViolations = (rows: ReadonlyArray<Record<string, unknown>>) => {
+          const counts = new Map<string, number>();
+          for (const v of rows) {
+            const key = violationKey(v);
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+          }
+          return counts;
+        };
+        const violationsBefore = countViolations(
+          yield* sql<Record<string, unknown>>`PRAGMA foreign_key_check`,
         );
         const totalBefore = new Map<string, number>();
         for (const { table } of counts) {
@@ -554,12 +562,20 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
             );
           }
         }
-        const violations = (yield* sql<Record<string, unknown>>`PRAGMA foreign_key_check`).filter(
-          (v) => !violationsBefore.has(violationKey(v)),
-        );
-        if (violations.length > 0) {
+        const violationsAfter = yield* sql<Record<string, unknown>>`PRAGMA foreign_key_check`;
+        // WITHOUT ROWID tables report rowid NULL, so their rows cannot be told apart.
+        if (violationsAfter.some((v) => v.rowid === null || v.rowid === undefined)) {
           return yield* fail(
-            `Foreign key check found ${violations.length} new violations after deletion.`,
+            "Foreign key check found a violation in a table without a rowid; refusing to proceed.",
+          );
+        }
+        let newViolations = 0;
+        for (const [key, afterCount] of countViolations(violationsAfter)) {
+          if (afterCount > (violationsBefore.get(key) ?? 0)) newViolations += 1;
+        }
+        if (newViolations > 0) {
+          return yield* fail(
+            `Foreign key check found ${newViolations} new violations after deletion.`,
           );
         }
       }),
