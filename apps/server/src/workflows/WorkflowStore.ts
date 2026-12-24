@@ -307,11 +307,13 @@ export class WorkflowStore extends Context.Service<
       name: string,
       kind: WorkflowStep["kind"],
     ) => Effect.Effect<number>;
+    /** Include a validated agent result in the same write as completion. */
     readonly stepEnded: (
       runId: string,
       name: string,
       status: "completed" | "failed",
       detail: string | null,
+      result?: { readonly value: Schema.Json; readonly said: string | undefined },
     ) => Effect.Effect<void>;
     readonly waitOpened: (wait: {
       readonly runId: string;
@@ -586,6 +588,14 @@ export const make = Effect.gen(function* () {
   // healthy run, so a database that cannot take it is a defect of the process instead.
   const write = <A, E>(runId: string, effect: Effect.Effect<A, E>) =>
     effect.pipe(Effect.orDie, Effect.andThen(PubSub.publish(changes, runId)), Effect.asVoid);
+  const resultColumns = (value: Schema.Json, said?: string) => {
+    const full = jsonText(value);
+    const kept = full.length <= STEP_RESULT_KEPT ? full : jsonText(stepResultCut(full));
+    const words = said?.trim() ?? "";
+    const keptSaid =
+      words === "" ? null : words.length <= STEP_RESULT_KEPT ? words : stepResultCut(words);
+    return sql`result_json = ${kept}, said = ${keptSaid}`;
+  };
   const waitColumns = sql`run_id, name, token, schema_json, request_json, watch_json, deadline, opened_at, woke_json`;
   // A run is also about each issue and pull request it touched, such as one it opened.
   const touchedKinds = [WorkflowReferenceKind.issue, WorkflowReferenceKind.pullRequest];
@@ -1125,7 +1135,7 @@ export const make = Effect.gen(function* () {
       );
       return Number(rows[0]?.attempts ?? 1);
     }),
-    stepEnded: Effect.fn("WorkflowStore.stepEnded")(function* (runId, name, status, detail) {
+    stepEnded: Effect.fn("WorkflowStore.stepEnded")(function* (runId, name, status, detail, result) {
       const at = yield* now;
       yield* write(
         runId,
@@ -1134,6 +1144,7 @@ export const make = Effect.gen(function* () {
             sql`
               UPDATE workflow_steps
               SET status = ${status}, detail = ${detail === null ? null : detailCut(detail)}, ended_at = ${at}
+                ${result === undefined ? sql`` : sql`, ${resultColumns(result.value, result.said)}`}
               WHERE run_id = ${runId} AND name = ${name}
             `,
             // A step that finished is progress: the next pause is the first in a row again.
@@ -1635,13 +1646,8 @@ export const make = Effect.gen(function* () {
       })),
     ),
     stepResult: Effect.fn("WorkflowStore.stepResult")(function* (runId, name, value, said) {
-      const full = jsonText(value);
-      const kept = full.length <= STEP_RESULT_KEPT ? full : jsonText(stepResultCut(full));
-      const words = said?.trim() ?? "";
-      const keptSaid =
-        words === "" ? null : words.length <= STEP_RESULT_KEPT ? words : stepResultCut(words);
       yield* sql`
-        UPDATE workflow_steps SET result_json = ${kept}, said = ${keptSaid}
+        UPDATE workflow_steps SET ${resultColumns(value, said)}
         WHERE run_id = ${runId} AND name = ${name}
       `.pipe(Effect.orDie);
     }),

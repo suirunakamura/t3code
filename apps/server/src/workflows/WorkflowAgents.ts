@@ -36,6 +36,11 @@ export interface AgentLaunch {
   readonly interactionMode?: ProviderInteractionMode | undefined;
 }
 
+export const TurnClock = Schema.Struct({
+  processId: Schema.String,
+  uptimeMs: Schema.Number,
+});
+
 export const AgentTurn = Schema.Struct({
   threadId: Schema.String,
   turnId: Schema.String,
@@ -43,6 +48,7 @@ export const AgentTurn = Schema.Struct({
   environment: Schema.optional(Schema.String),
   /** When the step's first turn started, which its time limit counts from. */
   startedAt: Schema.optional(Schema.Number),
+  startedClock: Schema.optional(TurnClock),
   /** Why no turn was started, for a step that takes that as an answer. The ids are then empty. */
   failed: Schema.optional(Schema.String),
 });

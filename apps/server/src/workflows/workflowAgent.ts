@@ -7,6 +7,8 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { Activity, DurableDeferred } from "effect/workflow";
+import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 
 import { checkOptions } from "./options.ts";
 import { stepReferences } from "./runReferences.ts";
@@ -26,6 +28,7 @@ import {
   type AgentModel,
   AgentResult,
   AgentTurn,
+  TurnClock,
   WorkflowAgents,
 } from "./WorkflowAgents.ts";
 import * as WorkflowStore from "./WorkflowStore.ts";
@@ -95,12 +98,45 @@ const NEW_THREAD_OPTIONS = [
   "interactionMode",
 ] as const;
 
+// A journal can outlive the process that sampled the clock.
+const processId = randomUUID();
+let darwinUptime: (() => number) | undefined;
+function uptimeMs(): number | undefined {
+  if (process.platform !== "darwin") return Number(process.hrtime.bigint()) / 1e6;
+  // Some libuv versions use mach_continuous_time, which advances during sleep.
+  try {
+    if (!darwinUptime) {
+      const koffi = createRequire(import.meta.url)("koffi") as typeof import("koffi");
+      const read = koffi
+        .load("/usr/lib/libSystem.B.dylib")
+        .func("clock_gettime_nsec_np", "uint64", ["int"]);
+      const CLOCK_UPTIME_RAW = 8;
+      darwinUptime = () => Number(read(CLOCK_UPTIME_RAW)) / 1e6;
+    }
+    return darwinUptime();
+  } catch {
+    // A server without native bindings can still use the journal's wall clock.
+    return undefined;
+  }
+}
+
+// Effect 4.2's TestClock has no type tag. Its timers and elapsed time must advance together.
+const turnUptime = Effect.clockWith((clock): Effect.Effect<number | undefined> =>
+  "adjust" in clock &&
+  typeof clock.adjust === "function" &&
+  "setTime" in clock &&
+  typeof clock.setTime === "function"
+    ? clock.currentTimeMillis
+    : Effect.sync(uptimeMs),
+);
+
 /** What the engine needs to see one turn of an agent step through to its end. */
 export const TurnWatch = Schema.Struct({
   agent: Schema.Struct({
     step: Schema.String,
     turn: AgentTurn,
     startedAt: Schema.optional(Schema.Number),
+    startedClock: Schema.optional(TurnClock),
     timeoutMs: Schema.optional(Schema.Number),
     quietMs: Schema.optional(Schema.Number),
     owesOutput: Schema.Boolean,
@@ -138,8 +174,16 @@ export const settleTurn = Effect.fn("workflow.agent.settle")(function* ({
       return yield* resultOf(watch.quietMs);
     }
     const limit = Duration.millis(watch.timeoutMs);
-    const left = startedAt + watch.timeoutMs - (yield* Clock.currentTimeMillis);
-    if (left > 0) {
+    const start = watch.startedClock;
+    for (;;) {
+      const now = start?.processId === processId ? yield* turnUptime : undefined;
+      const elapsed =
+        start !== undefined && now !== undefined && now >= start.uptimeMs
+          ? now - start.uptimeMs
+          : (yield* Clock.currentTimeMillis) - startedAt;
+      const left = watch.timeoutMs - elapsed;
+      if (left <= 0) break;
+      // A timer can fire on wake before the turn has used its awake-time budget.
       const result = yield* resultOf(watch.quietMs).pipe(
         Effect.timeoutOption(Duration.millis(left)),
       );
@@ -268,10 +312,17 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
             turn.turnId,
           ),
         ),
-        Effect.zipWith(Clock.currentTimeMillis, (turn, startedAt): AgentTurn => ({
-          ...turn,
-          startedAt,
-        })),
+        Effect.zipWith(
+          Effect.gen(function* () {
+            const startedAt = yield* Clock.currentTimeMillis;
+            const uptime = timeoutMs === undefined ? undefined : yield* turnUptime;
+            return {
+              startedAt,
+              startedClock: uptime === undefined ? undefined : { processId, uptimeMs: uptime },
+            };
+          }),
+          (turn, timing): AgentTurn => ({ ...turn, ...timing }),
+        ),
         // No machine, no project, no link: for a step that takes failure as an answer, that is one.
         onFailure === "pause"
           ? identity
@@ -285,7 +336,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
    */
   const ended = Effect.fn("workflow.agent.ended")(function* (
     turn: AgentTurn,
-    startedAt: number | undefined,
+    firstTurn: AgentTurn,
     round: number,
     correction: number,
   ) {
@@ -294,7 +345,8 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         agent: {
           step: name,
           turn,
-          startedAt,
+          startedAt: firstTurn.startedAt,
+          startedClock: firstTurn.startedClock,
           timeoutMs,
           quietMs: quiet === undefined ? undefined : Duration.toMillis(quiet),
           owesOutput: outputSchema !== undefined,
@@ -356,8 +408,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       Schema.Void,
       Effect.all(
         [
-          run.store.stepEnded(run.runId, name, "completed", null),
-          run.store.stepResult(run.runId, name, produced, said),
+          run.store.stepEnded(run.runId, name, "completed", null, { value: produced, said }),
           run.store.runResumed(run.runId),
         ],
         { discard: true },
@@ -376,12 +427,12 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       ),
     );
     // Counted from the step's first turn, so corrections do not buy more time.
-    const startedAt = turn.startedAt;
+    const firstTurn = turn;
     let problem = turn.failed === undefined ? "" : `the agent could not be started: ${turn.failed}`;
     let stopped = false;
     let died = false;
     for (let correction = 0; turn.failed === undefined; correction++) {
-      const result = yield* ended(turn, startedAt, round, correction);
+      const result = yield* ended(turn, firstTurn, round, correction);
       if (result.ending !== "completed") {
         stopped = result.ending === "stopped";
         died = result.ending === "failed";
