@@ -81,6 +81,13 @@ interface ProviderBatchPublication {
   readonly publish: Array<Effect.Effect<void>>;
   readonly projection: ProjectionStore.ProviderBatchProjection;
   eventCount: number;
+  // Cumulative per-phase wall time (ms), exposed as span attributes for diagnosis only.
+  preCheckMs: number;
+  normalizeMs: number;
+  appendMs: number;
+  applyMs: number;
+  outboxMs: number;
+  finishMs: number;
 }
 const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefined>(
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
@@ -776,15 +783,35 @@ const layerBase: Layer.Layer<
       const { committed } = yield* commitThenPublish(
         projectedThreadIds(input.events),
         Effect.gen(function* () {
+          const phaseBatch = batch;
+          const timed = <A, E, R>(
+            phase: "preCheckMs" | "normalizeMs" | "appendMs" | "applyMs" | "outboxMs",
+            effect: Effect.Effect<A, E, R>,
+          ): Effect.Effect<A, E, R> =>
+            phaseBatch === undefined
+              ? effect
+              : Effect.suspend(() => {
+                  const startedAt = performance.now();
+                  return effect.pipe(
+                    Effect.ensuring(
+                      Effect.sync(() => {
+                        phaseBatch[phase] += performance.now() - startedAt;
+                      }),
+                    ),
+                  );
+                });
+          const preCheck = yield* timed(
+            "preCheckMs",
+            Effect.gen(function* () {
           if (
             input.skipUnchangedNode &&
             event?.type === "node.updated" &&
             input.events.length === 1 &&
             (yield* projectionStore.isNodeStored(event.payload))
           )
-            return { committed: [], outcomes: [] };
+            return { skip: true as const, events: input.events };
           if (input.onlyIf !== undefined && !(yield* input.onlyIf)) {
-            return { committed: [], outcomes: [] };
+            return { skip: true as const, events: input.events };
           }
           // Check ownership in the same transaction that claims the native session.
           const imported = input.unlessNativeThreadOwned;
@@ -798,28 +825,43 @@ const layerBase: Layer.Layer<
                 AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${imported.nativeThreadRef.nativeId}
               LIMIT 1
             `;
-            if (owners.length > 0) return { committed: [], outcomes: [] };
+            if (owners.length > 0) return { skip: true as const, events: input.events };
           }
           // Checkpoint capture can finish after a cohort writer reads its parent run.
           // Merge in this transaction so the event log and projection keep that completion.
           const events = input.updateDelegatedCompletionOnly
             ? yield* updateDelegatedCompletionOnly(input.events, () => true)
             : input.events;
-          const normalized = yield* normalizeEvents(
-            input.guardPendingRequestCancellations === true
-              ? yield* guardRequestCancellations(events)
-              : events,
-            input.moveTurnItemToEnd,
-            input.keepStoredContextUsage,
+          return { skip: false as const, events };
+            }),
           );
-          const committed = yield* eventStore.append({
-            ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
-            events: normalized,
-          });
-          const outcomes = yield* applyStoredEvents(committed);
-          yield* effectOutbox.enqueue(input.effects);
+          if (preCheck.skip) return { committed: [], outcomes: [] };
+          const normalized = yield* timed(
+            "normalizeMs",
+            normalizeEvents(
+              input.guardPendingRequestCancellations === true
+                ? yield* guardRequestCancellations(preCheck.events)
+                : preCheck.events,
+              input.moveTurnItemToEnd,
+              input.keepStoredContextUsage,
+            ),
+          );
+          const committed = yield* timed(
+            "appendMs",
+            eventStore.append({
+              ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
+              events: normalized,
+            }),
+          );
+          const outcomes = yield* timed("applyMs", applyStoredEvents(committed));
+          yield* timed("outboxMs", effectOutbox.enqueue(input.effects));
           return { committed, outcomes };
-        }).pipe(Effect.withTracerEnabled(false)),
+        }).pipe(
+          // Set T3_TRACE_EVENT_SINK=1 to keep spans for this hot path while diagnosing.
+          process.env.T3_TRACE_EVENT_SINK === "1"
+            ? (effect) => effect
+            : Effect.withTracerEnabled(false),
+        ),
         ({ committed, outcomes }) =>
           Effect.gen(function* () {
             if (input.effects.length > 0) {
@@ -1452,6 +1494,12 @@ const layerBase: Layer.Layer<
           threadTouches: new Map(),
           projectedSequence: undefined,
         },
+        preCheckMs: 0,
+        normalizeMs: 0,
+        appendMs: 0,
+        applyMs: 0,
+        outboxMs: 0,
+        finishMs: 0,
       };
       let started = false;
       const result = yield* commitThenPublishNow(
@@ -1462,7 +1510,18 @@ const layerBase: Layer.Layer<
             effect.pipe(
               Effect.provideService(CurrentProviderBatch, batch),
               Effect.provideService(ProjectionStore.ProviderBatchProjectionState, batch.projection),
-              Effect.tap(() => ProjectionStore.finishProviderBatch(sql, batch.projection)),
+              Effect.tap(() =>
+                Effect.suspend(() => {
+                  const startedAt = performance.now();
+                  return ProjectionStore.finishProviderBatch(sql, batch.projection).pipe(
+                    Effect.ensuring(
+                      Effect.sync(() => {
+                        batch.finishMs += performance.now() - startedAt;
+                      }),
+                    ),
+                  );
+                }),
+              ),
             ),
           ),
         ),
@@ -1483,6 +1542,12 @@ const layerBase: Layer.Layer<
       yield* Effect.annotateCurrentSpan({
         "orchestration_v2.event_count": batch.eventCount,
         "orchestration_v2.batch_writes": batch.publish.length,
+        "orchestration_v2.phase.pre_check_ms": Math.round(batch.preCheckMs * 10) / 10,
+        "orchestration_v2.phase.normalize_ms": Math.round(batch.normalizeMs * 10) / 10,
+        "orchestration_v2.phase.append_ms": Math.round(batch.appendMs * 10) / 10,
+        "orchestration_v2.phase.apply_ms": Math.round(batch.applyMs * 10) / 10,
+        "orchestration_v2.phase.outbox_ms": Math.round(batch.outboxMs * 10) / 10,
+        "orchestration_v2.phase.finish_ms": Math.round(batch.finishMs * 10) / 10,
       });
       return result;
     });
