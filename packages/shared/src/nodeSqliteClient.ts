@@ -957,7 +957,10 @@ interface CheckpointSample {
 // Calls the tracer directly: the span carries the worker's own start and end, so a busy event
 // loop that delivers the message late does not move or stretch it. It has no db.system.name,
 // which would subject short checkpoints to routine SQL span sampling.
-const recordCheckpoint = Effect.fnUntraced(function* (sample: CheckpointSample, fullfsync: boolean) {
+const recordCheckpoint = Effect.fnUntraced(function* (
+  sample: CheckpointSample,
+  fullfsync: boolean,
+) {
   if (!(yield* References.TracerEnabled)) return;
   const timingEnabled = yield* References.TracerTimingEnabled;
   const tracer = yield* Effect.tracer;
@@ -1319,6 +1322,7 @@ const recordWriterWindow = Effect.fnUntraced(function* (
       Math.round(snapshot.checkpointMaxMs * 1000) / 1000,
     );
     if (snapshot.exceeded.length > 0) {
+      // oxlint-disable-next-line effecttsgo/global-json-in-effect -- primitive telemetry snapshot serialization
       span.attribute("db.window.exceeded_json", JSON.stringify(snapshot.exceeded));
     }
   }
@@ -1686,7 +1690,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
         runFork(recordWriterWindow(snapshot, writerWindow.version));
       }
     };
-    // oxlint-disable-next-line effecttsgo/global-timers -- periodic unref'd telemetry flush must not keep process alive
+    // oxlint-disable-next-line effecttsgo/global-timers-in-effect -- periodic unref'd telemetry flush must not keep process alive
     const timer = setInterval(flushWindow, windowIntervalMs);
     timer.unref();
     yield* Effect.addFinalizer(() =>
@@ -1717,9 +1721,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
   if (writerWorker && options.readonly !== true) {
     checkpointAfterWrite = yield* startCheckpointWorker(
       options.filename,
-      writerWindow !== undefined
-        ? (sample) => writerWindow.recordCheckpoint(sample)
-        : undefined,
+      writerWindow !== undefined ? (sample) => writerWindow.recordCheckpoint(sample) : undefined,
     );
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
