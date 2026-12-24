@@ -1,4 +1,7 @@
 import * as NodeSqlite from "node:sqlite";
+// The health probe is synchronous and cached so admission does not need a database query.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- file metadata is sampled outside Effect and at most once per second
+import * as NodeFS from "node:fs";
 import * as NodeUtil from "node:util";
 import * as NodeWorkerThreads from "node:worker_threads";
 
@@ -1038,6 +1041,18 @@ const nowWallMs = () => {
   return Date.now();
 };
 
+export interface SqliteHealthSnapshot {
+  readonly walBytes: number;
+  readonly uncheckpointedFrames: number;
+  readonly writerUtilization: number;
+  readonly maxLockWaitMs: number;
+}
+
+let healthSource: (() => SqliteHealthSnapshot) | undefined;
+
+/** The live server writer, if one is open; archive and read-only clients do not replace it. */
+export const getSqliteHealthSnapshot = (): SqliteHealthSnapshot | undefined => healthSource?.();
+
 const makeWriterWindowAccumulator = (version: string) => {
   let startMs = nowWallMs();
   let writerAcquireCount = 0;
@@ -1728,15 +1743,65 @@ const make = Effect.fn("makeWithDatabase")(function* (
   });
 
   const env = yield* HostProcess.Environment;
-  const windowIntervalMs = isFileDatabase ? statsWindowMs(env.T3_SQLITE_STATS_WINDOW_MS) : 0;
+  const telemetryIntervalMs = isFileDatabase ? statsWindowMs(env.T3_SQLITE_STATS_WINDOW_MS) : 0;
+  const healthEnabled =
+    isFileDatabase &&
+    options.writerWorker === true &&
+    !options.readonly &&
+    env.T3_ADMISSION_CONTROL_ENABLED !== "0";
+  const windowIntervalMs = telemetryIntervalMs || (healthEnabled ? STATS_WINDOW_DEFAULT_MS : 0);
   const windowVersion = env.T3CODE_VERSION ?? env.npm_package_version ?? "unknown";
   const writerWindow =
     windowIntervalMs > 0 ? makeWriterWindowAccumulator(windowVersion) : undefined;
+  let uncheckpointedFrames = 0;
+  let healthWindowStart = nowWallMs();
+  let healthHeldMs = 0;
+  let healthActiveSince: number | undefined;
+  let healthMaxWaitMs = 0;
+  const healthAcquire = (at: number, wait: number) => {
+    if (!healthEnabled) return;
+    healthActiveSince = at;
+    healthMaxWaitMs = Math.max(healthMaxWaitMs, wait);
+  };
+  const healthRelease = (at: number) => {
+    if (!healthEnabled) return;
+    if (healthActiveSince !== undefined) healthHeldMs += Math.max(0, at - healthActiveSince);
+    healthActiveSince = undefined;
+  };
   if (writerWindow !== undefined) {
+    let lastHealth = { writerUtilization: 0, maxLockWaitMs: 0 };
+    let cachedWalBytes = 0;
+    let walCheckedAt = 0;
+    const source = (): SqliteHealthSnapshot => {
+      const now = nowWallMs();
+      if (now - walCheckedAt >= 1_000 || now < walCheckedAt) {
+        try {
+          cachedWalBytes = NodeFS.statSync(`${NodeFS.realpathSync(options.filename)}-wal`).size;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") cachedWalBytes = 0;
+        }
+        walCheckedAt = now;
+      }
+      return { walBytes: cachedWalBytes, uncheckpointedFrames, ...lastHealth };
+    };
+    if (healthEnabled) healthSource = source;
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     const flushWindow = () => {
+      const now = nowWallMs();
+      const activeMs = healthActiveSince === undefined ? 0 : Math.max(0, now - healthActiveSince);
+      lastHealth = {
+        writerUtilization: Math.min(
+          1,
+          (healthHeldMs + activeMs) / Math.max(1, now - healthWindowStart),
+        ),
+        maxLockWaitMs: healthMaxWaitMs,
+      };
+      healthWindowStart = now;
+      healthHeldMs = 0;
+      healthMaxWaitMs = 0;
+      if (healthActiveSince !== undefined) healthActiveSince = now;
       const snapshot = writerWindow.takeSnapshot();
-      if (snapshot !== undefined) {
+      if (snapshot !== undefined && telemetryIntervalMs > 0) {
         runFork(recordWriterWindow(snapshot, writerWindow.version));
       }
     };
@@ -1747,6 +1812,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
       Effect.sync(() => {
         clearInterval(timer);
         flushWindow();
+        if (healthSource === source) healthSource = undefined;
       }),
     );
   }
@@ -1769,10 +1835,11 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(
-      options.filename,
-      writerWindow !== undefined ? (sample) => writerWindow.recordCheckpoint(sample) : undefined,
-    );
+    checkpointAfterWrite = yield* startCheckpointWorker(options.filename, (sample) => {
+      writerWindow?.recordCheckpoint(sample);
+      if (healthEnabled)
+        uncheckpointedFrames = Math.max(0, sample.logAfter - sample.checkpointedAfter);
+    });
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
         `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
@@ -1888,6 +1955,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
     owner: ConnectionOwner | undefined,
   ) => {
     const holdMs = Number((clock.monotonicTimeNanosUnsafe() - since) / 1000n) / 1000;
+    if (isWriter) healthRelease(clock.currentTimeMillisUnsafe());
     if (writerWindow !== undefined) {
       const resolvedOwner = owner ?? { fiberId: -1, name: "untraced" };
       if (isWriter) {
@@ -1930,6 +1998,8 @@ const make = Effect.fn("makeWithDatabase")(function* (
       const useConnection = Effect.suspend(() => {
         if (target.name === "writer") activeWriter = owner;
         const info = acquired(target, clock, start);
+        if (target.name === "writer")
+          healthAcquire(clock.currentTimeMillisUnsafe(), info.lockWaitMs);
         if (writerWindow !== undefined) {
           writerWindow.recordLockWait(
             target.name,
@@ -1989,6 +2059,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
           const heldAtEpochMs = clock.currentTimeMillisUnsafe();
           if (target.name === "writer") activeWriter = owner;
           const info = acquired(target, clock, start);
+          if (target.name === "writer") healthAcquire(heldAtEpochMs, info.lockWaitMs);
           if (writerWindow !== undefined) {
             writerWindow.recordLockWait(
               target.name,
