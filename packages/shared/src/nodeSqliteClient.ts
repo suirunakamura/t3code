@@ -513,8 +513,9 @@ const STATS_WINDOW_DEFAULT_MS = 10_000;
 const STATS_WINDOW_MIN_MS = 1_000;
 const STATS_WINDOW_MAX_MS = 300_000;
 const WRITER_HOLD_EXCEED_MS = 100;
+const READER_HOLD_EXCEED_MS = 100;
 const LOCK_WAIT_EXCEED_MS = 1_000;
-const WINDOW_EXCEEDED_MAX_ENTRIES = 64;
+const WINDOW_EXCEEDED_PER_KIND_MAX = 16;
 
 const statsWindowMs = (value: string | undefined) => {
   if (value === undefined) return STATS_WINDOW_DEFAULT_MS;
@@ -985,19 +986,26 @@ const recordCheckpoint = Effect.fnUntraced(function* (sample: CheckpointSample, 
   span.end(timingEnabled ? startTime + sample.durationNs : 0n, Exit.void);
 });
 
+type WindowExceededKind = "writer_hold" | "reader_hold" | "writer_wait" | "reader_wait";
+
 interface WindowExceededEntry {
-  readonly kind: "writer_hold" | "writer_wait" | "reader_wait";
+  readonly kind: WindowExceededKind;
   readonly started_at_ms: number;
   readonly hold_ms?: number;
   readonly lock_wait_ms?: number;
   readonly owner_name: string;
   readonly owner_fiber_id: number;
   readonly owner_trace_id?: string;
+  readonly blocker_name?: string;
+  readonly blocker_fiber_id?: number;
+  readonly blocker_trace_id?: string;
+  readonly blocker_holders?: ReadonlyArray<string>;
 }
 
 interface WriterWindowSnapshot {
   readonly startMs: number;
   readonly endMs: number;
+  readonly writerAcquireCount: number;
   readonly writerCount: number;
   readonly writerHoldSumMs: number;
   readonly writerHoldSumSqMs: number;
@@ -1006,6 +1014,9 @@ interface WriterWindowSnapshot {
   readonly writerLockWaitMaxMs: number;
   readonly writerLockWaitOver1000Ms: number;
   readonly readerCount: number;
+  readonly readerHoldCount: number;
+  readonly readerHoldMaxMs: number;
+  readonly readerHoldOver100Ms: number;
   readonly readerLockWaitMaxMs: number;
   readonly readerLockWaitOver1000Ms: number;
   readonly writerWorkerExecSumMs: number;
@@ -1018,8 +1029,14 @@ interface WriterWindowSnapshot {
   readonly exceededTruncated: number;
 }
 
+const nowWallMs = () => {
+  // oxlint-disable-next-line effecttsgo/global-date -- window span carries wall-clock epoch ms outside Effect clock
+  return Date.now();
+};
+
 const makeWriterWindowAccumulator = (version: string) => {
-  let startMs = Date.now();
+  let startMs = nowWallMs();
+  let writerAcquireCount = 0;
   let writerCount = 0;
   let writerHoldSumMs = 0;
   let writerHoldSumSqMs = 0;
@@ -1028,6 +1045,9 @@ const makeWriterWindowAccumulator = (version: string) => {
   let writerLockWaitMaxMs = 0;
   let writerLockWaitOver1000Ms = 0;
   let readerCount = 0;
+  let readerHoldCount = 0;
+  let readerHoldMaxMs = 0;
+  let readerHoldOver100Ms = 0;
   let readerLockWaitMaxMs = 0;
   let readerLockWaitOver1000Ms = 0;
   let writerWorkerExecSumMs = 0;
@@ -1037,10 +1057,17 @@ const makeWriterWindowAccumulator = (version: string) => {
   let checkpointMaxMs = 0;
   let checkpointBusyCount = 0;
   let exceeded: WindowExceededEntry[] = [];
+  let exceededByKind: Record<WindowExceededKind, number> = {
+    writer_hold: 0,
+    reader_hold: 0,
+    writer_wait: 0,
+    reader_wait: 0,
+  };
   let exceededTruncated = 0;
 
   const pushExceeded = (entry: WindowExceededEntry) => {
-    if (exceeded.length < WINDOW_EXCEEDED_MAX_ENTRIES) {
+    if (exceededByKind[entry.kind] < WINDOW_EXCEEDED_PER_KIND_MAX) {
+      exceededByKind[entry.kind] += 1;
       exceeded.push(entry);
     } else {
       exceededTruncated += 1;
@@ -1054,8 +1081,11 @@ const makeWriterWindowAccumulator = (version: string) => {
       lockWaitMs: number,
       startedAtMs: number,
       owner: ConnectionOwner,
+      ownerAtWaitStart?: ConnectionOwner,
+      readerHolders?: ReadonlyArray<string>,
     ) {
       if (connection === "writer") {
+        writerAcquireCount += 1;
         if (lockWaitMs > writerLockWaitMaxMs) writerLockWaitMaxMs = lockWaitMs;
         if (lockWaitMs > LOCK_WAIT_EXCEED_MS) {
           writerLockWaitOver1000Ms += 1;
@@ -1066,6 +1096,15 @@ const makeWriterWindowAccumulator = (version: string) => {
             owner_name: owner.name,
             owner_fiber_id: owner.fiberId,
             ...(owner.traceId !== undefined ? { owner_trace_id: owner.traceId } : {}),
+            ...(ownerAtWaitStart !== undefined
+              ? {
+                  blocker_name: ownerAtWaitStart.name,
+                  blocker_fiber_id: ownerAtWaitStart.fiberId,
+                  ...(ownerAtWaitStart.traceId !== undefined
+                    ? { blocker_trace_id: ownerAtWaitStart.traceId }
+                    : {}),
+                }
+              : {}),
           });
         }
       } else {
@@ -1080,6 +1119,9 @@ const makeWriterWindowAccumulator = (version: string) => {
             owner_name: owner.name,
             owner_fiber_id: owner.fiberId,
             ...(owner.traceId !== undefined ? { owner_trace_id: owner.traceId } : {}),
+            ...(readerHolders !== undefined && readerHolders.length > 0
+              ? { blocker_holders: readerHolders }
+              : {}),
           });
         }
       }
@@ -1101,6 +1143,21 @@ const makeWriterWindowAccumulator = (version: string) => {
         });
       }
     },
+    recordReaderHold(holdMs: number, startedAtMs: number, owner: ConnectionOwner) {
+      readerHoldCount += 1;
+      if (holdMs > readerHoldMaxMs) readerHoldMaxMs = holdMs;
+      if (holdMs > READER_HOLD_EXCEED_MS) {
+        readerHoldOver100Ms += 1;
+        pushExceeded({
+          kind: "reader_hold",
+          started_at_ms: startedAtMs,
+          hold_ms: holdMs,
+          owner_name: owner.name,
+          owner_fiber_id: owner.fiberId,
+          ...(owner.traceId !== undefined ? { owner_trace_id: owner.traceId } : {}),
+        });
+      }
+    },
     recordWriterWorkerExec(ms: number) {
       writerWorkerExecSumMs += ms;
       if (ms > writerWorkerExecMaxMs) writerWorkerExecMaxMs = ms;
@@ -1113,16 +1170,20 @@ const makeWriterWindowAccumulator = (version: string) => {
       if (sample.busy > 0) checkpointBusyCount += 1;
     },
     takeSnapshot(): WriterWindowSnapshot | undefined {
-      const endMs = Date.now();
+      const endMs = nowWallMs();
       const hasData =
+        writerAcquireCount > 0 ||
         writerCount > 0 ||
+        writerLockWaitMaxMs > 0 ||
         readerCount > 0 ||
+        readerHoldCount > 0 ||
         checkpointCount > 0 ||
         writerWorkerExecSumMs > 0 ||
         exceeded.length > 0;
       const snapshot: WriterWindowSnapshot = {
         startMs,
         endMs,
+        writerAcquireCount,
         writerCount,
         writerHoldSumMs,
         writerHoldSumSqMs,
@@ -1131,6 +1192,9 @@ const makeWriterWindowAccumulator = (version: string) => {
         writerLockWaitMaxMs,
         writerLockWaitOver1000Ms,
         readerCount,
+        readerHoldCount,
+        readerHoldMaxMs,
+        readerHoldOver100Ms,
         readerLockWaitMaxMs,
         readerLockWaitOver1000Ms,
         writerWorkerExecSumMs,
@@ -1143,6 +1207,7 @@ const makeWriterWindowAccumulator = (version: string) => {
         exceededTruncated,
       };
       startMs = endMs;
+      writerAcquireCount = 0;
       writerCount = 0;
       writerHoldSumMs = 0;
       writerHoldSumSqMs = 0;
@@ -1151,6 +1216,9 @@ const makeWriterWindowAccumulator = (version: string) => {
       writerLockWaitMaxMs = 0;
       writerLockWaitOver1000Ms = 0;
       readerCount = 0;
+      readerHoldCount = 0;
+      readerHoldMaxMs = 0;
+      readerHoldOver100Ms = 0;
       readerLockWaitMaxMs = 0;
       readerLockWaitOver1000Ms = 0;
       writerWorkerExecSumMs = 0;
@@ -1160,6 +1228,12 @@ const makeWriterWindowAccumulator = (version: string) => {
       checkpointMaxMs = 0;
       checkpointBusyCount = 0;
       exceeded = [];
+      exceededByKind = {
+        writer_hold: 0,
+        reader_hold: 0,
+        writer_wait: 0,
+        reader_wait: 0,
+      };
       exceededTruncated = 0;
       return hasData ? snapshot : undefined;
     },
@@ -1187,46 +1261,67 @@ const recordWriterWindow = Effect.fnUntraced(function* (
     root: true,
     sampled: !LogLevel.isGreaterThan(yield* Tracer.MinimumTraceLevel, "Info"),
   });
-  span.attribute("db.window.start_ms", snapshot.startMs);
-  span.attribute("db.window.end_ms", snapshot.endMs);
-  span.attribute("db.window.duration_ms", Math.max(0, snapshot.endMs - snapshot.startMs));
   span.attribute("db.window.pid", process.pid);
   span.attribute("db.window.version", version);
+  span.attribute("db.window.writer_acquire_count", snapshot.writerAcquireCount);
   span.attribute("db.window.writer_count", snapshot.writerCount);
-  span.attribute("db.window.writer_hold_sum_ms", Math.round(snapshot.writerHoldSumMs * 1000) / 1000);
-  span.attribute(
-    "db.window.writer_hold_sum_sq_ms",
-    Math.round(snapshot.writerHoldSumSqMs * 1000) / 1000,
-  );
-  span.attribute("db.window.writer_hold_max_ms", Math.round(snapshot.writerHoldMaxMs * 1000) / 1000);
   span.attribute("db.window.writer_hold_over_100ms", snapshot.writerHoldOver100Ms);
-  span.attribute(
-    "db.window.writer_lock_wait_max_ms",
-    Math.round(snapshot.writerLockWaitMaxMs * 1000) / 1000,
-  );
   span.attribute("db.window.writer_lock_wait_over_1000ms", snapshot.writerLockWaitOver1000Ms);
   span.attribute("db.window.reader_count", snapshot.readerCount);
-  span.attribute(
-    "db.window.reader_lock_wait_max_ms",
-    Math.round(snapshot.readerLockWaitMaxMs * 1000) / 1000,
-  );
+  span.attribute("db.window.reader_hold_count", snapshot.readerHoldCount);
+  span.attribute("db.window.reader_hold_over_100ms", snapshot.readerHoldOver100Ms);
   span.attribute("db.window.reader_lock_wait_over_1000ms", snapshot.readerLockWaitOver1000Ms);
-  span.attribute(
-    "db.window.writer_worker_exec_sum_ms",
-    Math.round(snapshot.writerWorkerExecSumMs * 1000) / 1000,
-  );
-  span.attribute(
-    "db.window.writer_worker_exec_max_ms",
-    Math.round(snapshot.writerWorkerExecMaxMs * 1000) / 1000,
-  );
   span.attribute("db.window.checkpoint_count", snapshot.checkpointCount);
-  span.attribute("db.window.checkpoint_sum_ms", Math.round(snapshot.checkpointSumMs * 1000) / 1000);
-  span.attribute("db.window.checkpoint_max_ms", Math.round(snapshot.checkpointMaxMs * 1000) / 1000);
   span.attribute("db.window.checkpoint_busy_count", snapshot.checkpointBusyCount);
-  if (snapshot.exceeded.length > 0) {
-    span.attribute("db.window.exceeded_json", JSON.stringify(snapshot.exceeded));
-  }
   span.attribute("db.window.exceeded_truncated", snapshot.exceededTruncated);
+  if (timingEnabled) {
+    span.attribute("db.window.start_ms", snapshot.startMs);
+    span.attribute("db.window.end_ms", snapshot.endMs);
+    span.attribute("db.window.duration_ms", Math.max(0, snapshot.endMs - snapshot.startMs));
+    span.attribute(
+      "db.window.writer_hold_sum_ms",
+      Math.round(snapshot.writerHoldSumMs * 1000) / 1000,
+    );
+    span.attribute(
+      "db.window.writer_hold_sum_sq_ms",
+      Math.round(snapshot.writerHoldSumSqMs * 1000) / 1000,
+    );
+    span.attribute(
+      "db.window.writer_hold_max_ms",
+      Math.round(snapshot.writerHoldMaxMs * 1000) / 1000,
+    );
+    span.attribute(
+      "db.window.writer_lock_wait_max_ms",
+      Math.round(snapshot.writerLockWaitMaxMs * 1000) / 1000,
+    );
+    span.attribute(
+      "db.window.reader_hold_max_ms",
+      Math.round(snapshot.readerHoldMaxMs * 1000) / 1000,
+    );
+    span.attribute(
+      "db.window.reader_lock_wait_max_ms",
+      Math.round(snapshot.readerLockWaitMaxMs * 1000) / 1000,
+    );
+    span.attribute(
+      "db.window.writer_worker_exec_sum_ms",
+      Math.round(snapshot.writerWorkerExecSumMs * 1000) / 1000,
+    );
+    span.attribute(
+      "db.window.writer_worker_exec_max_ms",
+      Math.round(snapshot.writerWorkerExecMaxMs * 1000) / 1000,
+    );
+    span.attribute(
+      "db.window.checkpoint_sum_ms",
+      Math.round(snapshot.checkpointSumMs * 1000) / 1000,
+    );
+    span.attribute(
+      "db.window.checkpoint_max_ms",
+      Math.round(snapshot.checkpointMaxMs * 1000) / 1000,
+    );
+    if (snapshot.exceeded.length > 0) {
+      span.attribute("db.window.exceeded_json", JSON.stringify(snapshot.exceeded));
+    }
+  }
   span.end(endTime, Exit.void);
 });
 
@@ -1580,8 +1675,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
 
   const env = yield* HostProcess.Environment;
   const windowIntervalMs = isFileDatabase ? statsWindowMs(env.T3_SQLITE_STATS_WINDOW_MS) : 0;
-  const windowVersion =
-    env.T3CODE_VERSION ?? env.npm_package_version ?? "unknown";
+  const windowVersion = env.T3CODE_VERSION ?? env.npm_package_version ?? "unknown";
   const writerWindow =
     windowIntervalMs > 0 ? makeWriterWindowAccumulator(windowVersion) : undefined;
   if (writerWindow !== undefined) {
@@ -1592,6 +1686,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
         runFork(recordWriterWindow(snapshot, writerWindow.version));
       }
     };
+    // oxlint-disable-next-line effecttsgo/global-timers -- periodic unref'd telemetry flush must not keep process alive
     const timer = setInterval(flushWindow, windowIntervalMs);
     timer.unref();
     yield* Effect.addFinalizer(() =>
@@ -1741,8 +1836,13 @@ const make = Effect.fn("makeWithDatabase")(function* (
     owner: ConnectionOwner | undefined,
   ) => {
     const holdMs = Number((clock.monotonicTimeNanosUnsafe() - since) / 1000n) / 1000;
-    if (isWriter && writerWindow !== undefined) {
-      writerWindow.recordWriterHold(holdMs, heldAtEpochMs, owner ?? { fiberId: -1, name: "untraced" });
+    if (writerWindow !== undefined) {
+      const resolvedOwner = owner ?? { fiberId: -1, name: "untraced" };
+      if (isWriter) {
+        writerWindow.recordWriterHold(holdMs, heldAtEpochMs, resolvedOwner);
+      } else {
+        writerWindow.recordReaderHold(holdMs, heldAtEpochMs, resolvedOwner);
+      }
     }
     if (span?._tag !== "Span") return;
     span.attribute("db.hold_ms", holdMs);
@@ -1757,8 +1857,9 @@ const make = Effect.fn("makeWithDatabase")(function* (
         });
       // Started before routing, so lock wait includes waiting for reader admission.
       return Effect.withFiber((fiber) => {
-        const start = fiber.getRef(Clock.Clock).monotonicTimeNanosUnsafe();
-        const waitStartedAtMs = Date.now();
+        const clock = fiber.getRef(Clock.Clock);
+        const start = clock.monotonicTimeNanosUnsafe();
+        const waitStartedAtMs = clock.currentTimeMillisUnsafe();
         return Effect.flatMap(route(claimed, restore), (target) =>
           restore(borrowTarget(target, use, start, waitStartedAtMs)),
         );
@@ -1778,7 +1879,14 @@ const make = Effect.fn("makeWithDatabase")(function* (
         if (target.name === "writer") activeWriter = owner;
         const info = acquired(target, clock, start);
         if (writerWindow !== undefined) {
-          writerWindow.recordLockWait(target.name, info.lockWaitMs, waitStartedAtMs, owner);
+          writerWindow.recordLockWait(
+            target.name,
+            info.lockWaitMs,
+            waitStartedAtMs,
+            owner,
+            ownerAtWaitStart,
+            info.readerHolders,
+          );
         }
         if (
           fiber.getRef(References.TracerEnabled) &&
@@ -1788,7 +1896,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
         }
         const span = Context.getOrUndefined(fiber.context, Tracer.ParentSpan);
         const heldSince = clock.monotonicTimeNanosUnsafe();
-        const heldAtEpochMs = Date.now();
+        const heldAtEpochMs = clock.currentTimeMillisUnsafe();
         return Effect.ensuring(
           use(target.connection),
           Effect.sync(() =>
@@ -1813,8 +1921,9 @@ const make = Effect.fn("makeWithDatabase")(function* (
   // Started before routing, so lock wait includes waiting for reader admission.
   const transactionAcquirer = Effect.uninterruptibleMask((maskRestore) =>
     Effect.withFiber((fiber) => {
-      const start = fiber.getRef(Clock.Clock).monotonicTimeNanosUnsafe();
-      const waitStartedAtMs = Date.now();
+      const startClock = fiber.getRef(Clock.Clock);
+      const start = startClock.monotonicTimeNanosUnsafe();
+      const waitStartedAtMs = startClock.currentTimeMillisUnsafe();
       const pending = fiber.getRef(TransactionAcquire);
       const restore = pending?.restore ?? maskRestore;
       return Effect.flatMap(route(claimedUntilScopeCloses, restore), (target) => {
@@ -1825,11 +1934,18 @@ const make = Effect.fn("makeWithDatabase")(function* (
         const span = Context.getOrUndefined(fiber.context, Tracer.ParentSpan);
         const acquire = Effect.tap(restore(target.lock.take(1)), () => {
           const heldSince = clock.monotonicTimeNanosUnsafe();
-          const heldAtEpochMs = Date.now();
+          const heldAtEpochMs = clock.currentTimeMillisUnsafe();
           if (target.name === "writer") activeWriter = owner;
           const info = acquired(target, clock, start);
           if (writerWindow !== undefined) {
-            writerWindow.recordLockWait(target.name, info.lockWaitMs, waitStartedAtMs, owner);
+            writerWindow.recordLockWait(
+              target.name,
+              info.lockWaitMs,
+              waitStartedAtMs,
+              owner,
+              ownerAtWaitStart,
+              info.readerHolders,
+            );
           }
           if (pending !== undefined) {
             pending.acquired = info;
