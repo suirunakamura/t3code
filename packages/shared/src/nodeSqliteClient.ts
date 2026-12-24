@@ -499,9 +499,29 @@ const endsReadTransaction = (sql: string) => /^\s*ROLLBACK\b|^\s*COMMIT\b/i.test
 
 // WAL readers run concurrently; one worker serialized every read behind the slowest transaction.
 const READER_POOL_SIZE = 4;
+const READER_POOL_MAX_SIZE = 16;
 const READER_STARTUP_TIMEOUT = Duration.seconds(10);
 const READER_RETRY_DELAY = Duration.seconds(1);
 const READER_RETRY_MAX_DELAY = Duration.minutes(1);
+
+const readerPoolSize = (value: string | undefined) => {
+  const n = value !== undefined && /^\d+$/.test(value) ? Number(value) : 0;
+  return n >= 1 && n <= READER_POOL_MAX_SIZE ? n : READER_POOL_SIZE;
+};
+
+const STATS_WINDOW_DEFAULT_MS = 10_000;
+const STATS_WINDOW_MIN_MS = 1_000;
+const STATS_WINDOW_MAX_MS = 300_000;
+const WRITER_HOLD_EXCEED_MS = 100;
+const LOCK_WAIT_EXCEED_MS = 1_000;
+const WINDOW_EXCEEDED_MAX_ENTRIES = 64;
+
+const statsWindowMs = (value: string | undefined) => {
+  if (value === undefined) return STATS_WINDOW_DEFAULT_MS;
+  if (["0", "false", "off"].includes(value.toLowerCase())) return 0;
+  const ms = /^\d+$/.test(value) ? Number(value) : 0;
+  return ms >= STATS_WINDOW_MIN_MS && ms <= STATS_WINDOW_MAX_MS ? ms : STATS_WINDOW_DEFAULT_MS;
+};
 
 // Bind transactions to one worker; fail after its exit instead of resuming outside the transaction on a replacement.
 const makeWorkerConnection = Effect.fnUntraced(function* (options: {
@@ -509,6 +529,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly role: "reader" | "writer";
   readonly readOnly: boolean;
   readonly onReply?: () => void;
+  readonly onWorkerExec?: (ms: number) => void;
   readonly readerTuning?: SqliteClientConfig["readerTuning"];
   readonly attachLive?: string | undefined;
 }) {
@@ -625,6 +646,9 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
             resume: (reply) => {
               // exec is SQLite time on the worker; the rest of the round trip is queueing,
               // transfer and event loop delay.
+              if (reply.ms !== undefined) {
+                options.onWorkerExec?.(reply.ms);
+              }
               // An interrupted statement can get its reply after its span has ended.
               if (span?._tag === "Span" && span.status._tag !== "Ended" && reply.ms !== undefined) {
                 span.attribute("db.worker_exec_ms", reply.ms);
@@ -961,6 +985,251 @@ const recordCheckpoint = Effect.fnUntraced(function* (sample: CheckpointSample, 
   span.end(timingEnabled ? startTime + sample.durationNs : 0n, Exit.void);
 });
 
+interface WindowExceededEntry {
+  readonly kind: "writer_hold" | "writer_wait" | "reader_wait";
+  readonly started_at_ms: number;
+  readonly hold_ms?: number;
+  readonly lock_wait_ms?: number;
+  readonly owner_name: string;
+  readonly owner_fiber_id: number;
+  readonly owner_trace_id?: string;
+}
+
+interface WriterWindowSnapshot {
+  readonly startMs: number;
+  readonly endMs: number;
+  readonly writerCount: number;
+  readonly writerHoldSumMs: number;
+  readonly writerHoldSumSqMs: number;
+  readonly writerHoldMaxMs: number;
+  readonly writerHoldOver100Ms: number;
+  readonly writerLockWaitMaxMs: number;
+  readonly writerLockWaitOver1000Ms: number;
+  readonly readerCount: number;
+  readonly readerLockWaitMaxMs: number;
+  readonly readerLockWaitOver1000Ms: number;
+  readonly writerWorkerExecSumMs: number;
+  readonly writerWorkerExecMaxMs: number;
+  readonly checkpointCount: number;
+  readonly checkpointSumMs: number;
+  readonly checkpointMaxMs: number;
+  readonly checkpointBusyCount: number;
+  readonly exceeded: ReadonlyArray<WindowExceededEntry>;
+  readonly exceededTruncated: number;
+}
+
+const makeWriterWindowAccumulator = (version: string) => {
+  let startMs = Date.now();
+  let writerCount = 0;
+  let writerHoldSumMs = 0;
+  let writerHoldSumSqMs = 0;
+  let writerHoldMaxMs = 0;
+  let writerHoldOver100Ms = 0;
+  let writerLockWaitMaxMs = 0;
+  let writerLockWaitOver1000Ms = 0;
+  let readerCount = 0;
+  let readerLockWaitMaxMs = 0;
+  let readerLockWaitOver1000Ms = 0;
+  let writerWorkerExecSumMs = 0;
+  let writerWorkerExecMaxMs = 0;
+  let checkpointCount = 0;
+  let checkpointSumMs = 0;
+  let checkpointMaxMs = 0;
+  let checkpointBusyCount = 0;
+  let exceeded: WindowExceededEntry[] = [];
+  let exceededTruncated = 0;
+
+  const pushExceeded = (entry: WindowExceededEntry) => {
+    if (exceeded.length < WINDOW_EXCEEDED_MAX_ENTRIES) {
+      exceeded.push(entry);
+    } else {
+      exceededTruncated += 1;
+    }
+  };
+
+  return {
+    version,
+    recordLockWait(
+      connection: Acquired["connection"],
+      lockWaitMs: number,
+      startedAtMs: number,
+      owner: ConnectionOwner,
+    ) {
+      if (connection === "writer") {
+        if (lockWaitMs > writerLockWaitMaxMs) writerLockWaitMaxMs = lockWaitMs;
+        if (lockWaitMs > LOCK_WAIT_EXCEED_MS) {
+          writerLockWaitOver1000Ms += 1;
+          pushExceeded({
+            kind: "writer_wait",
+            started_at_ms: startedAtMs,
+            lock_wait_ms: lockWaitMs,
+            owner_name: owner.name,
+            owner_fiber_id: owner.fiberId,
+            ...(owner.traceId !== undefined ? { owner_trace_id: owner.traceId } : {}),
+          });
+        }
+      } else {
+        readerCount += 1;
+        if (lockWaitMs > readerLockWaitMaxMs) readerLockWaitMaxMs = lockWaitMs;
+        if (lockWaitMs > LOCK_WAIT_EXCEED_MS) {
+          readerLockWaitOver1000Ms += 1;
+          pushExceeded({
+            kind: "reader_wait",
+            started_at_ms: startedAtMs,
+            lock_wait_ms: lockWaitMs,
+            owner_name: owner.name,
+            owner_fiber_id: owner.fiberId,
+            ...(owner.traceId !== undefined ? { owner_trace_id: owner.traceId } : {}),
+          });
+        }
+      }
+    },
+    recordWriterHold(holdMs: number, startedAtMs: number, owner: ConnectionOwner) {
+      writerCount += 1;
+      writerHoldSumMs += holdMs;
+      writerHoldSumSqMs += holdMs * holdMs;
+      if (holdMs > writerHoldMaxMs) writerHoldMaxMs = holdMs;
+      if (holdMs > WRITER_HOLD_EXCEED_MS) {
+        writerHoldOver100Ms += 1;
+        pushExceeded({
+          kind: "writer_hold",
+          started_at_ms: startedAtMs,
+          hold_ms: holdMs,
+          owner_name: owner.name,
+          owner_fiber_id: owner.fiberId,
+          ...(owner.traceId !== undefined ? { owner_trace_id: owner.traceId } : {}),
+        });
+      }
+    },
+    recordWriterWorkerExec(ms: number) {
+      writerWorkerExecSumMs += ms;
+      if (ms > writerWorkerExecMaxMs) writerWorkerExecMaxMs = ms;
+    },
+    recordCheckpoint(sample: CheckpointSample) {
+      const ms = Number(sample.durationNs) / 1_000_000;
+      checkpointCount += 1;
+      checkpointSumMs += ms;
+      if (ms > checkpointMaxMs) checkpointMaxMs = ms;
+      if (sample.busy > 0) checkpointBusyCount += 1;
+    },
+    takeSnapshot(): WriterWindowSnapshot | undefined {
+      const endMs = Date.now();
+      const hasData =
+        writerCount > 0 ||
+        readerCount > 0 ||
+        checkpointCount > 0 ||
+        writerWorkerExecSumMs > 0 ||
+        exceeded.length > 0;
+      const snapshot: WriterWindowSnapshot = {
+        startMs,
+        endMs,
+        writerCount,
+        writerHoldSumMs,
+        writerHoldSumSqMs,
+        writerHoldMaxMs,
+        writerHoldOver100Ms,
+        writerLockWaitMaxMs,
+        writerLockWaitOver1000Ms,
+        readerCount,
+        readerLockWaitMaxMs,
+        readerLockWaitOver1000Ms,
+        writerWorkerExecSumMs,
+        writerWorkerExecMaxMs,
+        checkpointCount,
+        checkpointSumMs,
+        checkpointMaxMs,
+        checkpointBusyCount,
+        exceeded,
+        exceededTruncated,
+      };
+      startMs = endMs;
+      writerCount = 0;
+      writerHoldSumMs = 0;
+      writerHoldSumSqMs = 0;
+      writerHoldMaxMs = 0;
+      writerHoldOver100Ms = 0;
+      writerLockWaitMaxMs = 0;
+      writerLockWaitOver1000Ms = 0;
+      readerCount = 0;
+      readerLockWaitMaxMs = 0;
+      readerLockWaitOver1000Ms = 0;
+      writerWorkerExecSumMs = 0;
+      writerWorkerExecMaxMs = 0;
+      checkpointCount = 0;
+      checkpointSumMs = 0;
+      checkpointMaxMs = 0;
+      checkpointBusyCount = 0;
+      exceeded = [];
+      exceededTruncated = 0;
+      return hasData ? snapshot : undefined;
+    },
+  };
+};
+
+// Emits a root non-routine span (no db.system.name, no routine annotation) so every 10s window
+// is retained regardless of routine sampling, capturing sub-10ms holds without span bloat.
+const recordWriterWindow = Effect.fnUntraced(function* (
+  snapshot: WriterWindowSnapshot,
+  version: string,
+) {
+  if (!(yield* References.TracerEnabled)) return;
+  const timingEnabled = yield* References.TracerTimingEnabled;
+  const tracer = yield* Effect.tracer;
+  const startTime = timingEnabled ? BigInt(snapshot.startMs) * 1_000_000n : 0n;
+  const endTime = timingEnabled ? BigInt(snapshot.endMs) * 1_000_000n : 0n;
+  const span = tracer.span({
+    name: "sqlite.writer_window",
+    parent: Option.none(),
+    annotations: Context.empty(),
+    links: [],
+    startTime,
+    kind: "internal",
+    root: true,
+    sampled: !LogLevel.isGreaterThan(yield* Tracer.MinimumTraceLevel, "Info"),
+  });
+  span.attribute("db.window.start_ms", snapshot.startMs);
+  span.attribute("db.window.end_ms", snapshot.endMs);
+  span.attribute("db.window.duration_ms", Math.max(0, snapshot.endMs - snapshot.startMs));
+  span.attribute("db.window.pid", process.pid);
+  span.attribute("db.window.version", version);
+  span.attribute("db.window.writer_count", snapshot.writerCount);
+  span.attribute("db.window.writer_hold_sum_ms", Math.round(snapshot.writerHoldSumMs * 1000) / 1000);
+  span.attribute(
+    "db.window.writer_hold_sum_sq_ms",
+    Math.round(snapshot.writerHoldSumSqMs * 1000) / 1000,
+  );
+  span.attribute("db.window.writer_hold_max_ms", Math.round(snapshot.writerHoldMaxMs * 1000) / 1000);
+  span.attribute("db.window.writer_hold_over_100ms", snapshot.writerHoldOver100Ms);
+  span.attribute(
+    "db.window.writer_lock_wait_max_ms",
+    Math.round(snapshot.writerLockWaitMaxMs * 1000) / 1000,
+  );
+  span.attribute("db.window.writer_lock_wait_over_1000ms", snapshot.writerLockWaitOver1000Ms);
+  span.attribute("db.window.reader_count", snapshot.readerCount);
+  span.attribute(
+    "db.window.reader_lock_wait_max_ms",
+    Math.round(snapshot.readerLockWaitMaxMs * 1000) / 1000,
+  );
+  span.attribute("db.window.reader_lock_wait_over_1000ms", snapshot.readerLockWaitOver1000Ms);
+  span.attribute(
+    "db.window.writer_worker_exec_sum_ms",
+    Math.round(snapshot.writerWorkerExecSumMs * 1000) / 1000,
+  );
+  span.attribute(
+    "db.window.writer_worker_exec_max_ms",
+    Math.round(snapshot.writerWorkerExecMaxMs * 1000) / 1000,
+  );
+  span.attribute("db.window.checkpoint_count", snapshot.checkpointCount);
+  span.attribute("db.window.checkpoint_sum_ms", Math.round(snapshot.checkpointSumMs * 1000) / 1000);
+  span.attribute("db.window.checkpoint_max_ms", Math.round(snapshot.checkpointMaxMs * 1000) / 1000);
+  span.attribute("db.window.checkpoint_busy_count", snapshot.checkpointBusyCount);
+  if (snapshot.exceeded.length > 0) {
+    span.attribute("db.window.exceeded_json", JSON.stringify(snapshot.exceeded));
+  }
+  span.attribute("db.window.exceeded_truncated", snapshot.exceededTruncated);
+  span.end(endTime, Exit.void);
+});
+
 const checkpointWorkerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
 const { DatabaseSync } = require("node:sqlite");
@@ -1055,7 +1324,10 @@ const sqliteVersion = () => {
 };
 
 // Returns the writer's per-statement notification, or undefined when the writer checkpoints alone.
-const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
+const startCheckpointWorker = Effect.fnUntraced(function* (
+  filename: string,
+  onCheckpoint?: (sample: CheckpointSample) => void,
+) {
   const warn = (reason: string) =>
     Effect.logWarning("SQLite checkpoint worker unavailable; the writer checkpoints its own WAL", {
       reason,
@@ -1101,7 +1373,9 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
     "message",
     (message: CheckpointSample | { readonly type?: unknown; readonly message?: unknown }) => {
       if (message?.type === "checkpoint") {
-        runFork(recordCheckpoint(message as CheckpointSample, fullfsync));
+        const sample = message as CheckpointSample;
+        onCheckpoint?.(sample);
+        runFork(recordCheckpoint(sample, fullfsync));
       } else if (message && "message" in message && message.type === "failed") {
         stop(String(message.message));
       }
@@ -1304,6 +1578,30 @@ const make = Effect.fn("makeWithDatabase")(function* (
     });
   });
 
+  const env = yield* HostProcess.Environment;
+  const windowIntervalMs = isFileDatabase ? statsWindowMs(env.T3_SQLITE_STATS_WINDOW_MS) : 0;
+  const windowVersion =
+    env.T3CODE_VERSION ?? env.npm_package_version ?? "unknown";
+  const writerWindow =
+    windowIntervalMs > 0 ? makeWriterWindowAccumulator(windowVersion) : undefined;
+  if (writerWindow !== undefined) {
+    const runFork = Effect.runForkWith(yield* Effect.context<never>());
+    const flushWindow = () => {
+      const snapshot = writerWindow.takeSnapshot();
+      if (snapshot !== undefined) {
+        runFork(recordWriterWindow(snapshot, writerWindow.version));
+      }
+    };
+    const timer = setInterval(flushWindow, windowIntervalMs);
+    timer.unref();
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        clearInterval(timer);
+        flushWindow();
+      }),
+    );
+  }
+
   const semaphore = yield* Semaphore.make(1);
   const writerWorker = options.writerWorker === true && isFileDatabase;
   let checkpointAfterWrite: (() => void) | undefined;
@@ -1313,13 +1611,21 @@ const make = Effect.fn("makeWithDatabase")(function* (
         role: "writer",
         readOnly: options.readonly ?? false,
         onReply: () => checkpointAfterWrite?.(),
+        ...(writerWindow !== undefined
+          ? { onWorkerExec: (ms: number) => writerWindow.recordWriterWorkerExec(ms) }
+          : {}),
       })
     : Effect.succeed(yield* makeConnection);
   // Opening now fails the layer for a file that is not a database, not its first query.
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(options.filename);
+    checkpointAfterWrite = yield* startCheckpointWorker(
+      options.filename,
+      writerWindow !== undefined
+        ? (sample) => writerWindow.recordCheckpoint(sample)
+        : undefined,
+    );
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
         `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
@@ -1329,9 +1635,10 @@ const make = Effect.fn("makeWithDatabase")(function* (
     }
   }
   const readerPool = { unavailable: false };
+  const configuredReaderPoolSize = readerPoolSize(env.T3_SQLITE_READER_POOL_SIZE);
   const readers =
     options.readerWorker && isFileDatabase
-      ? yield* Effect.forEach(Array.from({ length: READER_POOL_SIZE }), () =>
+      ? yield* Effect.forEach(Array.from({ length: configuredReaderPoolSize }), () =>
           Effect.map(
             Effect.all([
               makeReader(
@@ -1425,9 +1732,20 @@ const make = Effect.fn("makeWithDatabase")(function* (
     readerHolders: target.readerHolders,
   });
 
-  const annotateHeld = (span: Tracer.AnySpan | undefined, clock: Clock.Clock, since: bigint) => {
+  const annotateHeld = (
+    span: Tracer.AnySpan | undefined,
+    clock: Clock.Clock,
+    since: bigint,
+    isWriter: boolean,
+    heldAtEpochMs: number,
+    owner: ConnectionOwner | undefined,
+  ) => {
+    const holdMs = Number((clock.monotonicTimeNanosUnsafe() - since) / 1000n) / 1000;
+    if (isWriter && writerWindow !== undefined) {
+      writerWindow.recordWriterHold(holdMs, heldAtEpochMs, owner ?? { fiberId: -1, name: "untraced" });
+    }
     if (span?._tag !== "Span") return;
-    span.attribute("db.hold_ms", Number((clock.monotonicTimeNanosUnsafe() - since) / 1000n) / 1000);
+    span.attribute("db.hold_ms", holdMs);
   };
 
   const borrower: Borrower = (use) =>
@@ -1440,8 +1758,9 @@ const make = Effect.fn("makeWithDatabase")(function* (
       // Started before routing, so lock wait includes waiting for reader admission.
       return Effect.withFiber((fiber) => {
         const start = fiber.getRef(Clock.Clock).monotonicTimeNanosUnsafe();
+        const waitStartedAtMs = Date.now();
         return Effect.flatMap(route(claimed, restore), (target) =>
-          restore(borrowTarget(target, use, start)),
+          restore(borrowTarget(target, use, start, waitStartedAtMs)),
         );
       }).pipe(Effect.ensuring(Effect.suspend(() => release)));
     });
@@ -1449,24 +1768,32 @@ const make = Effect.fn("makeWithDatabase")(function* (
     target: Target,
     use: (connection: Connection) => Effect.Effect<A, E, R>,
     start: bigint,
+    waitStartedAtMs: number,
   ): Effect.Effect<A, E, R> =>
     Effect.withFiber((fiber) => {
       const clock = fiber.getRef(Clock.Clock);
       const ownerAtWaitStart = target.name === "writer" ? activeWriter : undefined;
-      const owner = target.name === "writer" ? connectionOwner(fiber) : undefined;
+      const owner = connectionOwner(fiber);
       const useConnection = Effect.suspend(() => {
         if (target.name === "writer") activeWriter = owner;
+        const info = acquired(target, clock, start);
+        if (writerWindow !== undefined) {
+          writerWindow.recordLockWait(target.name, info.lockWaitMs, waitStartedAtMs, owner);
+        }
         if (
           fiber.getRef(References.TracerEnabled) &&
           fiber.getRef(Statement.SpanPropagationEnabled)
         ) {
-          annotateAcquired(fiber, acquired(target, clock, start), ownerAtWaitStart);
+          annotateAcquired(fiber, info, ownerAtWaitStart);
         }
         const span = Context.getOrUndefined(fiber.context, Tracer.ParentSpan);
         const heldSince = clock.monotonicTimeNanosUnsafe();
+        const heldAtEpochMs = Date.now();
         return Effect.ensuring(
           use(target.connection),
-          Effect.sync(() => annotateHeld(span, clock, heldSince)),
+          Effect.sync(() =>
+            annotateHeld(span, clock, heldSince, target.name === "writer", heldAtEpochMs, owner),
+          ),
         );
       });
       const useOwnedConnection =
@@ -1487,26 +1814,32 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const transactionAcquirer = Effect.uninterruptibleMask((maskRestore) =>
     Effect.withFiber((fiber) => {
       const start = fiber.getRef(Clock.Clock).monotonicTimeNanosUnsafe();
+      const waitStartedAtMs = Date.now();
       const pending = fiber.getRef(TransactionAcquire);
       const restore = pending?.restore ?? maskRestore;
       return Effect.flatMap(route(claimedUntilScopeCloses, restore), (target) => {
         const scope = Context.getUnsafe(fiber.context, Scope.Scope);
         const clock = fiber.getRef(Clock.Clock);
         const ownerAtWaitStart = target.name === "writer" ? activeWriter : undefined;
-        const owner = target.name === "writer" ? connectionOwner(fiber) : undefined;
+        const owner = connectionOwner(fiber);
         const span = Context.getOrUndefined(fiber.context, Tracer.ParentSpan);
         const acquire = Effect.tap(restore(target.lock.take(1)), () => {
           const heldSince = clock.monotonicTimeNanosUnsafe();
+          const heldAtEpochMs = Date.now();
           if (target.name === "writer") activeWriter = owner;
+          const info = acquired(target, clock, start);
+          if (writerWindow !== undefined) {
+            writerWindow.recordLockWait(target.name, info.lockWaitMs, waitStartedAtMs, owner);
+          }
           if (pending !== undefined) {
-            pending.acquired = acquired(target, clock, start);
+            pending.acquired = info;
             pending.ownerAtWaitStart = ownerAtWaitStart;
           }
           return Scope.addFinalizer(
             scope,
             Effect.sync(() => {
               if (target.name === "writer" && activeWriter === owner) activeWriter = undefined;
-              annotateHeld(span, clock, heldSince);
+              annotateHeld(span, clock, heldSince, target.name === "writer", heldAtEpochMs, owner);
             }).pipe(Effect.andThen(target.lock.release(1))),
           );
         });
