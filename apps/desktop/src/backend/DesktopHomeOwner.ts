@@ -42,8 +42,11 @@ const isProcessAlive = (pid: number): boolean => {
   }
 };
 
-/** Reads the server's ownership lock (an exclusive transaction on `server-owner.sqlite`). */
-const probeHomeOwnershipLock = Effect.fn("DesktopHomeOwner.probeHomeOwnershipLock")(function* () {
+/**
+ * Whether a server holds the T3 home's ownership lock (an exclusive transaction on
+ * `server-owner.sqlite`). A read-only read is refused with SQLITE_BUSY only while it is held.
+ */
+const isHomeOwnershipLocked = Effect.fn("DesktopHomeOwner.isHomeOwnershipLocked")(function* () {
   const path = yield* Path.Path;
   const { stateDir } = yield* DesktopEnvironment.DesktopEnvironment;
   const lockPath = path.join(stateDir, "server-owner.sqlite");
@@ -53,28 +56,15 @@ const probeHomeOwnershipLock = Effect.fn("DesktopHomeOwner.probeHomeOwnershipLoc
       try {
         db.exec("PRAGMA busy_timeout = 0");
         db.prepare("SELECT count(*) FROM sqlite_master").get();
-        return { state: "free" as const };
+        return false;
       } finally {
         db.close();
       }
     } catch (cause) {
-      const errcode = cause instanceof Error && "errcode" in cause ? cause.errcode : undefined;
-      return {
-        state: errcode === 5 ? ("held" as const) : ("error" as const),
-        errcode,
-        message: cause instanceof Error ? cause.message : String(cause),
-      };
+      // Anything but SQLITE_BUSY (a missing file included) leaves the decision to the backend.
+      return cause instanceof Error && "errcode" in cause && cause.errcode === 5;
     }
   });
-});
-
-/**
- * Whether a server holds the T3 home's ownership lock. A read-only read is refused with
- * SQLITE_BUSY only while it is held; anything else (a missing file included) leaves the decision
- * to the backend.
- */
-const isHomeOwnershipLocked = Effect.fn("DesktopHomeOwner.isHomeOwnershipLocked")(function* () {
-  return (yield* probeHomeOwnershipLock()).state === "held";
 });
 
 // A quitting app's backend holds the lock until it exits, which can outlast the relaunch of an update.
@@ -110,7 +100,7 @@ export const readLiveHomeOwner = Effect.fn("DesktopHomeOwner.readLiveHomeOwner")
 
 const runReadOnly = (file: string, args: ReadonlyArray<string>) =>
   Effect.tryPromise({
-    try: () => execFile(file, [...args], { timeout: 2_000 }),
+    try: () => execFile(file, [...args], { timeout: 2_000, killSignal: "SIGKILL" }),
     catch: (cause) => cause as { code?: number | string; stdout?: string; stderr?: string },
   }).pipe(
     Effect.match({
@@ -140,9 +130,13 @@ const findLockFileUsers = Effect.fn("DesktopHomeOwner.findLockFileUsers")(functi
     : { processes: ps.stdout.split("\n").flatMap((line) => (line.trim() ? [line.trim()] : [])) };
 });
 
+// The error dialog and quit wait for the diagnosis, so it has its own deadline.
+const HOME_OWNERSHIP_DIAGNOSIS_TIMEOUT = Duration.seconds(5);
+
 /**
- * Log details for a home ownership conflict: the lock as probed now, why `server-runtime.json`
- * did or did not name an owner, and who has the lock file open. Reads only.
+ * Log details for a home ownership conflict: why `server-runtime.json` did or did not name an
+ * owner, and who has the lock file open. Reads only, and does not probe the lock again: a probe
+ * takes a shared lock that could refuse a server that is acquiring it.
  */
 export const diagnoseHomeOwnership = Effect.fn("DesktopHomeOwner.diagnoseHomeOwnership")(
   function* () {
@@ -150,8 +144,7 @@ export const diagnoseHomeOwnership = Effect.fn("DesktopHomeOwner.diagnoseHomeOwn
     const path = yield* Path.Path;
     const { stateDir } = yield* DesktopEnvironment.DesktopEnvironment;
     const lockPath = path.join(stateDir, "server-owner.sqlite");
-    const lock = yield* probeHomeOwnershipLock();
-    const ownerRecord = yield* fs.readFileString(path.join(stateDir, "server-runtime.json")).pipe(
+    const readOwnerRecord = fs.readFileString(path.join(stateDir, "server-runtime.json")).pipe(
       Effect.match({
         onFailure: (error) =>
           error.reason._tag === "NotFound"
@@ -171,7 +164,16 @@ export const diagnoseHomeOwnership = Effect.fn("DesktopHomeOwner.diagnoseHomeOwn
           }),
       }),
     );
-    return { lockPath, lock, ownerRecord, lockFileUsers: yield* findLockFileUsers(lockPath) };
+    return yield* Effect.all({
+      ownerRecord: readOwnerRecord,
+      lockFileUsers: findLockFileUsers(lockPath),
+    }).pipe(
+      Effect.map((details) => ({ lockPath, ...details })),
+      Effect.timeoutOrElse({
+        duration: HOME_OWNERSHIP_DIAGNOSIS_TIMEOUT,
+        orElse: () => Effect.succeed({ lockPath, diagnosis: "timed out" }),
+      }),
+    );
   },
 );
 
