@@ -483,10 +483,15 @@ export const loadSubscriberShellSnapshot = Effect.fn("ShellStream.loadSubscriber
           };
         }),
       )
-      .pipe(NodeSqliteClient.readOnly);
+      .pipe(
+        NodeSqliteClient.readOnly,
+        Effect.withSpan("ShellStream.loadSubscriberShellSnapshot.sql"),
+      );
     const base = buildActiveShellSnapshot({
       projects: read.projects,
-      threads: yield* read.decodeThreads,
+      threads: yield* read.decodeThreads.pipe(
+        Effect.withSpan("ShellStream.loadSubscriberShellSnapshot.decode"),
+      ),
       snapshotSequence: read.snapshotSequence,
     });
     const facts = read.facts ?? shellTrimFacts(base.threads);
