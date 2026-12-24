@@ -83,6 +83,9 @@ const TRUNCATE_TURN_ITEM_WINDOWS_PER_PASS = 100;
 const TOOL_OUTPUT_EVENTS_THROUGH = "tool-output-events-through";
 // Rowid the next turn item truncation pass resumes after.
 const TOOL_OUTPUT_TURN_ITEMS_CURSOR = "tool-output-turn-items-cursor";
+// Last rowid of the cycle that cursor belongs to. Fixed until the cycle completes, so rows
+// appended meanwhile cannot keep it from wrapping around.
+const TOOL_OUTPUT_TURN_ITEMS_END = "tool-output-turn-items-end";
 const REFERENCE_SCAN_WINDOW = 1000;
 const HEAD_SCAN_STREAMS = 500;
 // Bounds how long one purge statement holds the writer: on a real database a 500-row batch of
@@ -848,6 +851,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         readonly offline: boolean;
         readonly eventsThrough: number;
         readonly turnItemsCursor: number;
+        readonly turnItemsEnd: number;
         readonly head: number;
         readonly now: DateTime.Utc;
       },
@@ -857,14 +861,20 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         SELECT COALESCE(MAX(rowid), 0) AS row_id FROM orchestration_v2_projection_turn_items
       `.pipe(NodeSqliteClient.readOnly);
       const maxRowid = bounds[0]?.row_id ?? 0;
+      // A missing end starts a new cycle. Deleted tail rows can leave the table short of a saved one.
+      let cycleEnd = options.turnItemsEnd > 0 ? options.turnItemsEnd : maxRowid;
       // An offline pass is a deliberate full compaction.
-      let afterRowid =
-        options.offline || options.turnItemsCursor >= maxRowid ? 0 : options.turnItemsCursor;
+      let afterRowid = options.offline ? 0 : Math.max(0, options.turnItemsCursor);
+      if (options.offline || afterRowid >= Math.min(cycleEnd, maxRowid)) {
+        afterRowid = 0;
+        cycleEnd = maxRowid;
+      }
+      const scanEnd = Math.min(cycleEnd, maxRowid);
       const windowBudget = options.offline
         ? Number.POSITIVE_INFINITY
         : TRUNCATE_TURN_ITEM_WINDOWS_PER_PASS;
-      for (let windows = 0; afterRowid < maxRowid && windows < windowBudget; windows += 1) {
-        const windowEnd = Math.min(afterRowid + TRUNCATE_SCAN_WINDOW, maxRowid);
+      for (let windows = 0; afterRowid < scanEnd && windows < windowBudget; windows += 1) {
+        const windowEnd = Math.min(afterRowid + TRUNCATE_SCAN_WINDOW, scanEnd);
         const rows = yield* sql<{ readonly rowid: number; readonly type: string }>`
           SELECT rowid, type
           FROM orchestration_v2_projection_turn_items NOT INDEXED
@@ -908,11 +918,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         afterRowid = rows.length < TRUNCATE_BATCH_SIZE ? windowEnd : rows.at(-1)!.rowid;
         yield* betweenPages;
       }
-      yield* writeMetadata(
-        TOOL_OUTPUT_TURN_ITEMS_CURSOR,
-        afterRowid >= maxRowid ? 0 : afterRowid,
-        options.now,
-      );
+      const cycleDone = afterRowid >= scanEnd;
+      yield* writeMetadata(TOOL_OUTPUT_TURN_ITEMS_CURSOR, cycleDone ? 0 : afterRowid, options.now);
+      yield* writeMetadata(TOOL_OUTPUT_TURN_ITEMS_END, cycleDone ? 0 : cycleEnd, options.now);
 
       let truncatedEventCount = 0;
       let afterSequence = options.eventsThrough;
@@ -1004,7 +1012,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           WHERE projection_name IN (
             'thread-projections', ${EVENT_LOG_PRUNE_MARK}, ${EVENT_LOG_PRUNED_THROUGH},
             ${LEGACY_RECEIPTS_THROUGH}, ${TOOL_OUTPUT_EVENTS_THROUGH},
-            ${TOOL_OUTPUT_TURN_ITEMS_CURSOR}
+            ${TOOL_OUTPUT_TURN_ITEMS_CURSOR}, ${TOOL_OUTPUT_TURN_ITEMS_END}
           )
         `.pipe(NodeSqliteClient.readOnly);
         const read = (name: string) => metadata.find((row) => row.projection_name === name);
@@ -1073,6 +1081,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             offline,
             eventsThrough: read(TOOL_OUTPUT_EVENTS_THROUGH)?.last_sequence ?? 0,
             turnItemsCursor: read(TOOL_OUTPUT_TURN_ITEMS_CURSOR)?.last_sequence ?? 0,
+            turnItemsEnd: read(TOOL_OUTPUT_TURN_ITEMS_END)?.last_sequence ?? 0,
             head,
             now,
           },
