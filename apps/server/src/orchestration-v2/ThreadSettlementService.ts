@@ -59,6 +59,7 @@ import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor
 
 type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt" | "mergedAt">;
 
+const SETTLEMENT_LOOKUP_FAILED = Symbol("settlementLookupFailed");
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const SETTLE_SCRIPT_SLOT_TIMEOUT = "5 minutes";
 // Safety-net cadence for time-based settlement (snooze expiry, idle timeout). Threads settle
@@ -716,10 +717,31 @@ export const make = Effect.gen(function* () {
       }
       // Remembered git state is enough to rule a thread out; only an answer
       // that would settle it is confirmed against fresh git state.
-      const remembered = yield* git.branchPullRequest(
+      let remembered = yield* git.branchPullRequest(
         { cwd, branch: thread.branch },
         { refresh, confirmTerminal: false },
       );
+      if (hasDeferred && !refresh && remembered === null) {
+        // A cached "no pull request" can be up to 10 seconds old; retention must not settle
+        // on it. Re-read it, and keep the thread if that read fails.
+        const rechecked = yield* git
+          .branchPullRequest(
+            { cwd, branch: thread.branch },
+            { refresh: true, confirmTerminal: false },
+          )
+          .pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning(
+                  "automatic thread settlement skipped: pull request recheck failed",
+                  { threadIds: group.map((member) => member.id), cause: Cause.pretty(cause) },
+                ).pipe(Effect.as(SETTLEMENT_LOOKUP_FAILED)),
+            ),
+          );
+        if (rechecked === SETTLEMENT_LOOKUP_FAILED) return SETTLEMENT_LOOKUP_FAILED;
+        remembered = rechecked;
+      }
       noPullRequestRechecks.record(key, nowMs, remembered !== null);
       if (refresh || remembered === null || remembered.state === "open") {
         return ownedByAnotherThread(remembered) ? undefined : remembered;
@@ -773,6 +795,7 @@ export const make = Effect.gen(function* () {
               () => Effect.void,
             ),
           );
+          if (pullRequest === SETTLEMENT_LOOKUP_FAILED) return;
           if (pullRequest === undefined) return yield* settleDeferred(group);
           yield* Effect.forEach(
             group,
@@ -790,7 +813,7 @@ export const make = Effect.gen(function* () {
               Effect.logWarning("automatic thread settlement skipped", {
                 threadIds: group.map((thread) => thread.id),
                 cause: Cause.pretty(cause),
-              }).pipe(Effect.andThen(settleDeferred(group))),
+              }),
           ),
         ),
       { concurrency: 8, discard: true },
