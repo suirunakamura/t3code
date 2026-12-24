@@ -71,6 +71,7 @@ import type {
 import {
   IDLE_COMPACTION_TEXT,
   idleCompactionOf,
+  ThreadPullRequestLink,
   isProviderNativeSubagentThread,
   isQueuedProviderThreadPlaceholder,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
@@ -936,6 +937,10 @@ export interface ProjectionStoreV2Shape {
   readonly getSettlementCandidates: (
     threadId?: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ProjectionSettlementCandidate>, ProjectionStoreV2Error>;
+  readonly getExplicitlyLinkedPullRequests: () => Effect.Effect<
+    ReadonlyArray<NonNullable<OrchestrationV2AppThread["pullRequests"]>>,
+    ProjectionStoreV2Error
+  >;
   readonly getThreadsWithPullRequests: (
     threadId?: ThreadId,
     options?: { readonly includeArchived?: boolean },
@@ -1711,6 +1716,7 @@ type SettlementThreadRow = Pick<
   | "latest_user_message_at"
 > & {
   readonly latest_resuming_message_at: string | null;
+  readonly updated_at: string;
 };
 
 type ShellItemCountRow = {
@@ -1850,6 +1856,10 @@ const decodePullRequestThread = Schema.decodeUnknownEffect(
 const forkRunIdsJson = Schema.fromJsonString(Schema.Array(RunId));
 const decodeForkRunIds = Schema.decodeUnknownEffect(forkRunIdsJson);
 const encodeForkRunIds = Schema.encodeEffect(forkRunIdsJson);
+
+const decodeExplicitPullRequests = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Array(ThreadPullRequestLink)),
+);
 
 const decodeThreadPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
@@ -5311,7 +5321,9 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
         const decodedTurnItems = yield* decodeRows(
           decodeTurnItemPayload,
           threadId,
-        )(boundedTurnItemRows);
+        )(boundedTurnItemRows).pipe(
+          Effect.withSpan("ProjectionStore.readCanonicalProjection.decodeTurnItems"),
+        );
         const storedTurnItems: ReadonlyArray<OrchestrationV2TurnItem> = decodedTurnItems.map(
           (item, index) => {
             const turnDeferredWork = windowPlan?.turnDeferredWorkByAnchorId.get(String(item.id));
@@ -5473,7 +5485,9 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 FROM latest_owner AS owner
               `;
 
-        const thread = yield* decodeThreadPayload(threadRow.payload_json);
+        const thread = yield* decodeThreadPayload(threadRow.payload_json).pipe(
+          Effect.withSpan("ProjectionStore.readCanonicalProjection.decodeThread"),
+        );
         const pruneWindowMessages =
           window?.pruneOffWindowMessages === true &&
           (fields === undefined || fields.includes("messages"));
@@ -6196,7 +6210,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
               AND ${threadId} IN (source_thread_id, target_thread_id)
             ORDER BY rowid ASC
           `,
-        ]);
+        ]).pipe(Effect.withSpan("ProjectionStore.readCanonicalProjection.sqlRows"));
 
         const [
           runs,
@@ -6228,7 +6242,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
           decodeRows(decodeCheckpointPayload, threadId)(checkpointRows),
           decodeRows(decodeContextHandoffPayload, threadId)(contextHandoffRows),
           decodeRows(decodeContextTransferPayload, threadId)(contextTransferRows),
-        ]);
+        ]).pipe(Effect.withSpan("ProjectionStore.readCanonicalProjection.decodeRows"));
         let messages = unprunedMessages;
         if (pruneWindowMessages) {
           // Collect referenced IDs from already-decoded window records so SQLite uses key/partial
@@ -11526,11 +11540,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
             const detachedPrompt = yield* readDetachedPrompt(threadId, projection, options);
             // Pending requests outlive their turn's window; clients read their prompt from the card.
             const retainedIds = new Set(projection.turnItems.map((item) => item.id));
-            const pendingCards = (yield* decodeRows(
-              decodeTurnItemPayload,
-              threadId,
-            )(
-              yield* sql<PayloadRow>`
+            const pendingRows = yield* sql<PayloadRow>`
                 SELECT item.payload_json
                 FROM orchestration_v2_projection_runtime_requests AS request
                 CROSS JOIN orchestration_v2_projection_turn_items AS item
@@ -11539,7 +11549,12 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                   AND json_extract(item.payload_json, '$.requestId') = request.runtime_request_id
                 WHERE request.thread_id = ${threadId} AND request.status = 'pending'
                   AND item.thread_id = ${threadId}
-              `,
+              `.pipe(Effect.withSpan("ProjectionStore.getThreadSnapshotWindow.sqlPendingCards"));
+            const pendingCards = (yield* decodeRows(
+              decodeTurnItemPayload,
+              threadId,
+            )(pendingRows).pipe(
+              Effect.withSpan("ProjectionStore.getThreadSnapshotWindow.decodePendingCards"),
             )).filter((item) => !retainedIds.has(item.id));
             const windowProjection =
               pendingCards.length === 0
@@ -12246,10 +12261,19 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
       return { providerThreadsByThreadId, pendingTurnItemsByThreadId };
     });
 
-    const getSettlementCandidates: ProjectionStoreV2Shape["getSettlementCandidates"] = (threadId) =>
-      Effect.gen(function* () {
-        const rows = yield* sql<SettlementThreadRow>`
-            SELECT t.thread_id, t.payload_json,
+    const getSettlementCandidates: ProjectionStoreV2Shape["getSettlementCandidates"] = Effect.fn(
+      "ProjectionStore.getSettlementCandidates",
+    )(
+      function* (threadId) {
+        const collected: Array<{
+          row: SettlementThreadRow;
+          candidate: ProjectionSettlementCandidate;
+        }> = [];
+        let cursor: string | undefined;
+        while (true) {
+          const readPage = Effect.gen(function* () {
+            const rows = yield* sql<SettlementThreadRow>`
+            SELECT t.thread_id, t.updated_at, t.payload_json,
               r.run_id AS latest_run_id,
               r.status AS latest_run_status,
               r.requested_at AS latest_run_requested_at,
@@ -12279,7 +12303,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 ORDER BY message.updated_at DESC, message.message_id DESC
                 LIMIT 1
               ) AS latest_resuming_message_at
-            FROM orchestration_v2_projection_threads t
+            FROM orchestration_v2_projection_threads t ${threadId === undefined ? sql`INDEXED BY sqlite_autoindex_orchestration_v2_projection_threads_1` : sql``}
             LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
               SELECT latest.run_id FROM orchestration_v2_projection_runs latest
               WHERE latest.thread_id = t.thread_id
@@ -12287,7 +12311,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
               ORDER BY latest.ordinal DESC, latest.run_id DESC
               LIMIT 1
             )
-            WHERE t.deleted_at IS NULL${threadId === undefined ? sql`` : sql` AND t.thread_id = ${threadId}`}
+            WHERE t.deleted_at IS NULL${threadId === undefined ? (cursor === undefined ? sql`` : sql` AND t.thread_id > ${cursor}`) : sql` AND t.thread_id = ${threadId}`}
               AND t.archived_at IS NULL
               AND (
                 ${indexedField("$.settledOverride")} IS NULL
@@ -12373,69 +12397,99 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                       )
                   )
               )
-            ORDER BY t.updated_at ASC, t.thread_id ASC
+            ${threadId === undefined ? sql`ORDER BY t.thread_id LIMIT 500` : sql`ORDER BY t.updated_at ASC, t.thread_id ASC`}
           `;
-        if (rows.length === 0) return [];
-        const threadIds = rows.map((row) => ThreadId.make(row.thread_id));
-        const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
-          yield* pendingBackgroundDataByThreadId({
-            providerThreadRows: yield* selectShellProviderThreadRows(threadIds),
-            pendingTurnItemRows: yield* selectShellPendingTurnItemRows(threadIds),
-          });
-        return yield* Effect.forEach(rows, (row) =>
-          Effect.gen(function* () {
-            const thread = yield* decodeThreadPayload(row.payload_json);
-            const status = shellStatusFromStoredRunStatus(row.latest_run_status);
-            const latestRunId = row.latest_run_id === null ? null : RunId.make(row.latest_run_id);
+            const threadIds = rows.map((row) => ThreadId.make(row.thread_id));
             return {
-              ...thread,
-              pinnedAt: thread.pinnedAt ?? null,
+              rows,
+              providerThreadRows:
+                rows.length === 0 ? [] : yield* selectShellProviderThreadRows(threadIds),
+              pendingTurnItemRows:
+                rows.length === 0 ? [] : yield* selectShellPendingTurnItemRows(threadIds),
+            };
+          });
+          const page = yield* (
+            threadId === undefined ? sql.withTransaction(readPage) : readPage
+          ).pipe(Effect.withSpan("ProjectionStore.getSettlementCandidates.sql"));
+          if (page.rows.length === 0) break;
+          const decoded = yield* Effect.gen(function* () {
+            const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
+              yield* pendingBackgroundDataByThreadId(page);
+            return yield* Effect.forEach(page.rows, (row) =>
+              Effect.gen(function* () {
+                const thread = yield* decodeThreadPayload(row.payload_json);
+                const status = shellStatusFromStoredRunStatus(row.latest_run_status);
+                const latestRunId =
+                  row.latest_run_id === null ? null : RunId.make(row.latest_run_id);
+                return {
+                  ...thread,
+                  pinnedAt: thread.pinnedAt ?? null,
 
-              autoSettleDisabledAt: thread.autoSettleDisabledAt ?? null,
-              snoozedUntil: thread.snoozedUntil ?? null,
-              snoozedAt: thread.snoozedAt ?? null,
-              status,
-              latestRunId,
-              latestRunRequestedAt:
-                row.latest_run_requested_at === null
-                  ? null
-                  : DateTime.makeUnsafe(row.latest_run_requested_at),
-              latestRunStartedAt:
-                row.latest_run_started_at === null
-                  ? null
-                  : DateTime.makeUnsafe(row.latest_run_started_at),
-              latestRunCompletedAt:
-                row.latest_run_completed_at === null
-                  ? null
-                  : DateTime.makeUnsafe(row.latest_run_completed_at),
-              latestRunQuiet: yield* quietRunFromToolsJson(row.latest_run_quiet_tools_json),
-              latestUserMessageAt:
-                row.latest_user_message_at === null
-                  ? null
-                  : DateTime.makeUnsafe(row.latest_user_message_at),
-              latestResumingMessageAt:
-                row.latest_resuming_message_at === null
-                  ? null
-                  : DateTime.makeUnsafe(row.latest_resuming_message_at),
-              activityRunStatus: null,
-              activityRunStartedAt: null,
-              pendingRuntimeRequest: null,
-              pendingGuestMessageCount: pendingGuestMessageCount(thread.guestShare),
-              pendingBackgroundTasks: derivePendingBackgroundWork({
-                latestRun:
-                  latestRunId === null || status === "idle"
-                    ? null
-                    : { id: latestRunId, ordinal: 0, status },
-                providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
-                turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
-                activeProviderThreadId: thread.activeProviderThreadId,
-                hasActiveRun: false,
-                pullRequests: thread.pullRequests,
+                  autoSettleDisabledAt: thread.autoSettleDisabledAt ?? null,
+                  snoozedUntil: thread.snoozedUntil ?? null,
+                  snoozedAt: thread.snoozedAt ?? null,
+                  status,
+                  latestRunId,
+                  latestRunRequestedAt:
+                    row.latest_run_requested_at === null
+                      ? null
+                      : DateTime.makeUnsafe(row.latest_run_requested_at),
+                  latestRunStartedAt:
+                    row.latest_run_started_at === null
+                      ? null
+                      : DateTime.makeUnsafe(row.latest_run_started_at),
+                  latestRunCompletedAt:
+                    row.latest_run_completed_at === null
+                      ? null
+                      : DateTime.makeUnsafe(row.latest_run_completed_at),
+                  latestRunQuiet: yield* quietRunFromToolsJson(row.latest_run_quiet_tools_json),
+                  latestUserMessageAt:
+                    row.latest_user_message_at === null
+                      ? null
+                      : DateTime.makeUnsafe(row.latest_user_message_at),
+                  latestResumingMessageAt:
+                    row.latest_resuming_message_at === null
+                      ? null
+                      : DateTime.makeUnsafe(row.latest_resuming_message_at),
+                  activityRunStatus: null,
+                  activityRunStartedAt: null,
+                  pendingRuntimeRequest: null,
+                  pendingGuestMessageCount: pendingGuestMessageCount(thread.guestShare),
+                  pendingBackgroundTasks: derivePendingBackgroundWork({
+                    latestRun:
+                      latestRunId === null || status === "idle"
+                        ? null
+                        : { id: latestRunId, ordinal: 0, status },
+                    providerThreads: providerThreadsByThreadId.get(thread.id) ?? [],
+                    turnItems: pendingTurnItemsByThreadId.get(thread.id) ?? [],
+                    activeProviderThreadId: thread.activeProviderThreadId,
+                    hasActiveRun: false,
+                    pullRequests: thread.pullRequests,
+                  }),
+                } satisfies ProjectionSettlementCandidate;
               }),
-            } satisfies ProjectionSettlementCandidate;
-          }),
+            );
+          }).pipe(Effect.withSpan("ProjectionStore.getSettlementCandidates.decode"));
+          for (let i = 0; i < page.rows.length; i++)
+            collected.push({ row: page.rows[i]!, candidate: decoded[i]! });
+          if (threadId !== undefined || page.rows.length < 500) break;
+          cursor = page.rows[page.rows.length - 1]!.thread_id;
+        }
+        collected.sort((a, b) =>
+          a.row.updated_at < b.row.updated_at
+            ? -1
+            : a.row.updated_at > b.row.updated_at
+              ? 1
+              : a.row.thread_id < b.row.thread_id
+                ? -1
+                : a.row.thread_id > b.row.thread_id
+                  ? 1
+                  : 0,
         );
-      }).pipe(Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })));
+        return collected.map(({ candidate }) => candidate);
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
 
     const getOpenRemoteDelegatedTasks: ProjectionStoreV2Shape["getOpenRemoteDelegatedTasks"] = sql<{
       readonly thread_id: string;
@@ -12462,6 +12516,23 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
       ),
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
+
+    const getExplicitlyLinkedPullRequests: ProjectionStoreV2Shape["getExplicitlyLinkedPullRequests"] =
+      Effect.fn("ProjectionStore.getExplicitlyLinkedPullRequests")(
+        function* () {
+          const rows = yield* sql<{ readonly pull_requests_json: string }>`
+          SELECT json_extract(payload_json, '$.pullRequests') AS pull_requests_json
+          FROM orchestration_v2_projection_threads
+          WHERE deleted_at IS NULL
+            AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END) IS NOT NULL
+          ORDER BY updated_at ASC, thread_id ASC
+        `;
+          return yield* Effect.forEach(rows, (row) =>
+            decodeExplicitPullRequests(row.pull_requests_json),
+          );
+        },
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
 
     // The minute sweeps reread mostly unchanged rows; reuse a thread's decode while its payload digest matches.
     const textEncoder = new TextEncoder();
@@ -13520,6 +13591,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
       findThread: readOnReader(findThread),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),
+      getExplicitlyLinkedPullRequests: readOnReader(getExplicitlyLinkedPullRequests),
       getThreadTitles: readOnReader(getThreadTitles),
       getThreadLinkMetadata: readOnReader(getThreadLinkMetadata),
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
@@ -13640,6 +13712,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         getMessagesById: route(live.getMessagesById, archive.getMessagesById, (t) => t),
         getThreadSnapshot: route(live.getThreadSnapshot, archive.getThreadSnapshot, (t) => t),
       } satisfies ProjectionStoreV2Shape;
-    }).pipe(Effect.catch(() => Effect.succeed(live)));
+    }).pipe(Effect.orElseSucceed(() => live));
   }).pipe(Effect.provide(layerLive)),
 );

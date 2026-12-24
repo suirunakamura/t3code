@@ -594,10 +594,8 @@ export const make = Effect.gen(function* () {
     const explicitlyLinked = new Set(
       groups.size === 0
         ? []
-        : (yield* projections.getThreadsWithPullRequests(undefined, {
-            includeArchived: true,
-          })).flatMap((thread) =>
-            visibleThreadPullRequests(thread.pullRequests ?? []).map(threadPullRequestKeyOf),
+        : (yield* projections.getExplicitlyLinkedPullRequests()).flatMap((links) =>
+            visibleThreadPullRequests(links).map(threadPullRequestKeyOf),
           ),
     );
     const ownedByAnotherThread = (pullRequest: GitManager.GitBranchPullRequest | null) => {
