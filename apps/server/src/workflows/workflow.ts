@@ -192,6 +192,22 @@ const untypedResult = (value: unknown): Effect.Effect<Schema.Json> => {
  * One journaled action of the step `name`: it happens once, and a replay returns what it stored.
  * A failure marks the step failed and pauses the run here; resuming the run executes it again.
  */
+/** Close a particular try before the caller's retry or recovery can start a new one. */
+export const recordAttemptFailure = (
+  store: WorkflowStore.WorkflowStore["Service"],
+  runId: string,
+  name: string,
+  attempt: number,
+  cause: Cause.Cause<unknown>,
+) =>
+  store.stepAttemptFailed(
+    runId,
+    name,
+    attempt,
+    Cause.hasInterruptsOnly(cause) ? "aborted" : "failed",
+    text(Cause.squash(cause)),
+  );
+
 export const journaled = <A, I, E>(
   run: RunContext["Service"],
   name: string,
@@ -330,9 +346,14 @@ const stepAs = <A, I, X, E>(
     const encodeResult = Schema.encodeEffect(resultCodec);
     // Made per try, so a retry numbers its signals from the start again and counts as an attempt.
     // A step that dies is a failed try like any other, so `retry` runs it again.
-    const execute = Effect.andThen(
-      run.store.stepStarted(run.runId, name, "step"),
-      Effect.suspend(() => Effect.provideContext(code, run.forStep(name))),
+    const execute = Effect.uninterruptibleMask((restore) =>
+      Effect.flatMap(run.store.stepStarted(run.runId, name, "step"), (attempt) =>
+        restore(Effect.suspend(() => Effect.provideContext(code, run.forStep(name)))).pipe(
+          Effect.onError((cause) =>
+            recordAttemptFailure(run.store, run.runId, name, attempt, cause),
+          ),
+        ),
+      ),
     ).pipe(
       Effect.catchCause((cause) =>
         Cause.hasDies(cause) && !Cause.hasInterrupts(cause)
