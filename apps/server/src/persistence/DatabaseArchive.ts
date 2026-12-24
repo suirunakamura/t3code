@@ -190,6 +190,7 @@ class Components {
 const plan = Effect.fn("DatabaseArchive.plan")(function* (
   sql: SqlClient.SqlClient,
   cutoff: string,
+  archivePath: string,
 ) {
   const blocking = ACTIVE_RUN_STATUSES;
   const candidates = yield* sql<{ readonly thread_id: string }>`
@@ -243,6 +244,18 @@ const plan = Effect.fn("DatabaseArchive.plan")(function* (
   const [hasRuns] = yield* sql<{ readonly n: number }>`
     SELECT COUNT(*) AS n FROM sqlite_master
     WHERE type = 'table' AND name = 'orchestration_v2_projection_runs'`;
+  if ((hasRuns?.n ?? 0) === 1) {
+    // An empty run_id never occurs in the real schema and the joins below skip it, so it could
+    // hide a cross-thread reference. Refuse rather than guess.
+    const [emptyRun] = yield* sql<{ readonly n: number }>`
+      SELECT COUNT(*) AS n FROM orchestration_v2_projection_runs WHERE run_id = ''`;
+    if ((emptyRun?.n ?? 0) > 0) {
+      return yield* new DatabaseArchiveError({
+        path: archivePath,
+        reason: `orchestration_v2_projection_runs has ${emptyRun?.n} rows with an empty run_id; refusing to archive.`,
+      });
+    }
+  }
   if ((hasRunKey?.n ?? 0) === 2 && (hasRuns?.n ?? 0) === 1) {
     const rows = yield* sql<{ readonly a: string; readonly b: string }>`
       SELECT DISTINCT r.thread_id AS a, c.thread_id AS b
@@ -400,7 +413,7 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
   yield* sql`CREATE TEMP TABLE IF NOT EXISTS _archive_selected_scheduled_tasks (task_id TEXT PRIMARY KEY)`;
   yield* sql.unsafe(`DELETE FROM ${SELECTED_TASKS}`);
   return yield* Effect.gen(function* () {
-    const result = yield* plan(sql, cutoff);
+    const result = yield* plan(sql, cutoff, options.archivePath);
     for (const threadId of result.selected) {
       yield* sql.unsafe(`INSERT INTO ${SELECTED} (thread_id) VALUES (?)`, [threadId]);
     }
@@ -484,6 +497,18 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
         catch: (cause) =>
           fail(`Could not publish the archive without overwriting: ${String(cause)}`),
       });
+      // Persist the new directory entry before any source row is deleted.
+      yield* Effect.tryPromise({
+        try: async () => {
+          const dir = await NodeFSP.open(directory, "r");
+          try {
+            await dir.sync();
+          } finally {
+            await dir.close();
+          }
+        },
+        catch: (cause) => fail(`Could not fsync the archive directory: ${String(cause)}`),
+      });
       return copied;
     }).pipe(Effect.ensuring(removeStaging));
     if (!published) return yield* fail("The archive was not published.");
@@ -496,6 +521,19 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
         // AFTER DELETE triggers and ON DELETE CASCADE can remove target rows of a later table
         // before its own DELETE runs, so per-statement changes() is not a valid invariant.
         // Verify the end state instead: no target rows remain, and no non-target row changed.
+        // Violations that already exist are unrelated to this archive; only new ones fail it.
+        const violationKey = (v: Record<string, unknown>) => JSON.stringify(v);
+        const countViolations = (rows: ReadonlyArray<Record<string, unknown>>) => {
+          const counts = new Map<string, number>();
+          for (const v of rows) {
+            const key = violationKey(v);
+            counts.set(key, (counts.get(key) ?? 0) + 1);
+          }
+          return counts;
+        };
+        const violationsBefore = countViolations(
+          yield* sql<Record<string, unknown>>`PRAGMA foreign_key_check`,
+        );
         const totalBefore = new Map<string, number>();
         for (const { table } of counts) {
           const [row] = yield* sql.unsafe<{ readonly n: number }>(
@@ -524,9 +562,21 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
             );
           }
         }
-        const violations = yield* sql<Record<string, unknown>>`PRAGMA foreign_key_check`;
-        if (violations.length > 0) {
-          return yield* fail(`Foreign key check found ${violations.length} violations after deletion.`);
+        const violationsAfter = yield* sql<Record<string, unknown>>`PRAGMA foreign_key_check`;
+        // WITHOUT ROWID tables report rowid NULL, so their rows cannot be told apart.
+        if (violationsAfter.some((v) => v.rowid === null || v.rowid === undefined)) {
+          return yield* fail(
+            "Foreign key check found a violation in a table without a rowid; refusing to proceed.",
+          );
+        }
+        let newViolations = 0;
+        for (const [key, afterCount] of countViolations(violationsAfter)) {
+          if (afterCount > (violationsBefore.get(key) ?? 0)) newViolations += 1;
+        }
+        if (newViolations > 0) {
+          return yield* fail(
+            `Foreign key check found ${newViolations} new violations after deletion.`,
+          );
         }
       }),
       )
