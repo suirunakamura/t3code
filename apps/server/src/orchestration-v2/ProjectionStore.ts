@@ -3209,6 +3209,11 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
             case "run.updated": {
               const payloadJson = yield* encodeRunPayload(event.payload);
               const payload = parseEncodedPayload(payloadJson);
+              const requestedAt = stringField(payload, "requestedAt");
+              const readyAt =
+                event.payload.status === "queued"
+                  ? null
+                  : (nullableStringField(payload, "startedAt") ?? requestedAt);
               writes.push(sql`
               INSERT INTO orchestration_v2_projection_runs (
                 run_id,
@@ -3219,6 +3224,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 provider_thread_id,
                 status,
                 requested_at,
+                ready_at,
                 completed_at,
                 payload_json
               )
@@ -3230,7 +3236,8 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 ${event.payload.providerInstanceId},
                 ${event.payload.providerThreadId},
                 ${event.payload.status},
-                ${stringField(payload, "requestedAt")},
+                ${requestedAt},
+                ${readyAt},
                 ${nullableStringField(payload, "completedAt")},
                 ${payloadJson}
               )
@@ -3243,6 +3250,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 provider_thread_id = excluded.provider_thread_id,
                 status = excluded.status,
                 requested_at = excluded.requested_at,
+                ready_at = COALESCE(orchestration_v2_projection_runs.ready_at, excluded.ready_at),
                 completed_at = excluded.completed_at,
                 payload_json = ${keepRecordedRunOutput(
                   keepRecordedRunField(
