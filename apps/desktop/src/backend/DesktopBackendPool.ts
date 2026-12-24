@@ -288,7 +288,11 @@ export const layer = Layer.effect(
       onStateDirOwned: (run) =>
         // A WSL primary owns the distro's home, so the desktop home's owner record says nothing about it.
         (run.runningDistro === undefined
-          ? DesktopHomeOwner.readLiveHomeOwner().pipe(
+          ? DesktopHomeOwner.diagnoseHomeOwnership().pipe(
+              Effect.flatMap((diagnosis) =>
+                logBackendPoolWarning("backend found another server owning the T3 home", diagnosis),
+              ),
+              Effect.andThen(DesktopHomeOwner.readLiveHomeOwner()),
               Effect.map((owner) => DesktopHomeOwner.homeOwnedMessage(owner, environment.baseDir)),
               Effect.provideContext(homeOwnerContext),
             )

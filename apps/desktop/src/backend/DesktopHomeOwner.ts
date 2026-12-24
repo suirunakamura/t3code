@@ -98,6 +98,85 @@ export const readLiveHomeOwner = Effect.fn("DesktopHomeOwner.readLiveHomeOwner")
   );
 });
 
+const runReadOnly = (file: string, args: ReadonlyArray<string>) =>
+  Effect.tryPromise({
+    try: () => execFile(file, [...args], { timeout: 2_000, killSignal: "SIGKILL" }),
+    catch: (cause) => cause as { code?: number | string; stdout?: string; stderr?: string },
+  }).pipe(
+    Effect.match({
+      // lsof and ps exit 1 without any output when nothing matches.
+      onFailure: (cause) =>
+        cause.code === 1 && !cause.stderr
+          ? { stdout: cause.stdout ?? "" }
+          : { stdout: "", error: String(cause.code ?? "timed out or killed") },
+      onSuccess: ({ stdout }) => ({ stdout }),
+    }),
+  );
+
+/** Processes that have the lock file open. A hint only: having it open is not holding the lock. */
+const findLockFileUsers = Effect.fn("DesktopHomeOwner.findLockFileUsers")(function* (
+  lockPath: string,
+) {
+  const { platform } = yield* DesktopEnvironment.DesktopEnvironment;
+  if (platform === "win32") return { unavailable: "not supported on Windows" };
+  const open = yield* runReadOnly("lsof", ["-t", "--", lockPath]);
+  if ("error" in open) return { unavailable: `lsof failed: ${open.error}` };
+  const pids = open.stdout.split("\n").filter((pid) => pid !== "" && pid !== String(process.pid));
+  if (pids.length === 0) return { processes: [] };
+  // The executable name only: full command lines can carry secrets.
+  const ps = yield* runReadOnly("ps", ["-o", "pid=,ppid=,etime=,comm=", "-p", pids.join(",")]);
+  return "error" in ps
+    ? { pids, unavailable: `ps failed: ${ps.error}` }
+    : { processes: ps.stdout.split("\n").flatMap((line) => (line.trim() ? [line.trim()] : [])) };
+});
+
+// The error dialog and quit wait for the diagnosis, so it has its own deadline.
+const HOME_OWNERSHIP_DIAGNOSIS_TIMEOUT = Duration.seconds(5);
+
+/**
+ * Log details for a home ownership conflict: why `server-runtime.json` did or did not name an
+ * owner, and who has the lock file open. Reads only, and does not probe the lock again: a probe
+ * takes a shared lock that could refuse a server that is acquiring it.
+ */
+export const diagnoseHomeOwnership = Effect.fn("DesktopHomeOwner.diagnoseHomeOwnership")(
+  function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const { stateDir } = yield* DesktopEnvironment.DesktopEnvironment;
+    const lockPath = path.join(stateDir, "server-owner.sqlite");
+    const readOwnerRecord = fs.readFileString(path.join(stateDir, "server-runtime.json")).pipe(
+      Effect.match({
+        onFailure: (error) =>
+          error.reason._tag === "NotFound"
+            ? { status: "missing" }
+            : { status: "unreadable", reason: error.reason._tag },
+        onSuccess: (raw) =>
+          Option.match(decodeHomeOwner(raw), {
+            // The content is not logged: it failed to parse, so nothing vouches for what it holds.
+            onNone: () => ({ status: "invalid" }),
+            onSome: ({ pid, port, serverVersion, serviceManaged }) => ({
+              status: isProcessAlive(pid) ? "pid-alive" : "pid-not-alive",
+              pid,
+              port,
+              serverVersion,
+              serviceManaged,
+            }),
+          }),
+      }),
+    );
+    return yield* Effect.all({
+      ownerRecord: readOwnerRecord,
+      lockFileUsers: findLockFileUsers(lockPath),
+    }).pipe(
+      Effect.map((details) => ({ lockPath, ...details })),
+      Effect.timeoutOrElse({
+        duration: HOME_OWNERSHIP_DIAGNOSIS_TIMEOUT,
+        orElse: () => Effect.succeed({ lockPath, diagnosis: "timed out" }),
+      }),
+    );
+  },
+);
+
 const SSH_LAUNCH_LOCK_WAIT = Duration.seconds(10);
 const SSH_LAUNCH_LOCK_HOLD = Duration.minutes(2);
 

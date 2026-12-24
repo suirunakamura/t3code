@@ -248,6 +248,7 @@ const startLocalBackend = Effect.gen(function* () {
     const owner = yield* DesktopHomeOwner.readLiveHomeOwner();
     yield* logBootstrapWarning("bootstrap found another server owning the T3 home", {
       owner: Option.getOrNull(owner),
+      ...(yield* DesktopHomeOwner.diagnoseHomeOwnership()),
     });
     yield* (yield* ElectronDialog.ElectronDialog).showErrorBox(
       m(msg("This T3 home is unavailable")),
