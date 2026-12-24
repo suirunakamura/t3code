@@ -10,6 +10,7 @@ import {
   CommandId,
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
+  type ProjectId,
   type RunId,
   type ThreadId,
   type ThreadPullRequestSnapshot,
@@ -62,8 +63,9 @@ type SettlementPullRequest = Pick<ThreadPullRequestSnapshot, "state" | "closedAt
 const SETTLEMENT_LOOKUP_FAILED = Symbol("settlementLookupFailed");
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const SETTLE_SCRIPT_SLOT_TIMEOUT = "5 minutes";
+const THREAD_SWEEP_WINDOW = Duration.millis(250);
 // Safety-net cadence for time-based settlement (snooze expiry, idle timeout). Threads settle
-// immediately through per-thread event sweeps and merge sweeps; a full scan reads every
+// promptly through per-thread event sweeps and merge sweeps; a full scan reads every
 // non-archived thread (tens of thousands on busy servers), so it must not run every minute.
 const FULL_SWEEP_INTERVAL = "10 minutes";
 // Minimum gap between back-to-back full sweeps. Settles produced by a full sweep itself (and
@@ -423,7 +425,6 @@ export const make = Effect.gen(function* () {
     const automaticSettlementEnabled = autoSettlementConfigured(settings);
     const threads = yield* projections.getSettlementCandidates(threadId);
     if (threads.length === 0) return;
-    let projectShells = threadId === undefined ? yield* projectStore.listShells() : [];
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     for (const [key, readAtMs] of quietOpenReadAt) {
       if (nowMs - readAtMs >= QUIET_SYNC_INTERVAL_MS) quietOpenReadAt.delete(key);
@@ -530,16 +531,15 @@ export const make = Effect.gen(function* () {
           thread.linkedPullRequest != null ||
           thread.branchPullRequest != null,
       );
-    const [lookup] = lookupCandidates;
-    if (threadId !== undefined && lookup !== undefined) {
-      // The checkout belongs to the thread, but its pull request can belong to another project.
-      const reference = lookup.linkedPullRequest ?? lookup.branchPullRequest;
-      const projectIds = [lookup.projectId];
-      if (reference != null && reference.projectId !== lookup.projectId) {
-        projectIds.push(reference.projectId);
-      }
-      projectShells = yield* projectStore.listShells({ projectIds });
+    // A pull request can belong to a different project than the checkout.
+    const projectIds = new Set<ProjectId>();
+    for (const thread of lookupCandidates) {
+      projectIds.add(thread.projectId);
+      const reference = thread.linkedPullRequest ?? thread.branchPullRequest;
+      if (reference != null) projectIds.add(reference.projectId);
     }
+    const projectShells =
+      projectIds.size === 0 ? [] : yield* projectStore.listShells({ projectIds: [...projectIds] });
     const projects = new Map(projectShells.map((project) => [project.id, project]));
     const lookupCwdByThreadId = new Map<string, string>();
     yield* Effect.forEach(
@@ -891,7 +891,12 @@ export const make = Effect.gen(function* () {
       if (state === "running") threadSweepStates.set(threadId, "rerun");
       if (state !== undefined) return Effect.void;
       threadSweepStates.set(threadId, "queued");
-      return sweepThread(threadId).pipe(FiberSet.run(threadSweeps), Effect.asVoid);
+      // Keep the window bounded and outside the semaphore. A rerun skips this delay.
+      return Effect.sleep(THREAD_SWEEP_WINDOW).pipe(
+        Effect.andThen(sweepThread(threadId)),
+        FiberSet.run(threadSweeps),
+        Effect.asVoid,
+      );
     });
 
   // Settle scripts run one at a time: a script may clean up across the repository, and a burst of
