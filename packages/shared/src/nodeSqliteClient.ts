@@ -898,6 +898,10 @@ const CHECKPOINT_FRAMES = 4_000;
 // corruption. This targets a 30 s sync attempt; a pinned reader can delay sync indefinitely.
 const CHECKPOINT_MAX_AGE_MS = 30_000;
 const CHECKPOINT_NOTIFY_MS = 50;
+// A PASSIVE run that leaves CHECKPOINT_FRAMES or more behind retries after a short delay, which
+// doubles up to the maximum while attempts make no progress, as under a pinned reader.
+const CHECKPOINT_RETRY_MIN_MS = 1_000;
+const CHECKPOINT_RETRY_MAX_MS = 5_000;
 // If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
 // Sized well above CHECKPOINT_FRAMES because PASSIVE runs during active writes leave a tail that
 // grows the WAL across passes until a quiet gap lets it reset.
@@ -917,6 +921,7 @@ interface CheckpointSample {
   readonly startedAtMs: number;
   readonly durationNs: bigint;
   readonly force: boolean;
+  readonly retry: boolean;
   readonly busy: number;
   readonly logBefore: number;
   readonly checkpointedBefore: number;
@@ -946,6 +951,7 @@ const recordCheckpoint = Effect.fnUntraced(function* (sample: CheckpointSample, 
     span.attribute("db.checkpoint_ms", Number(sample.durationNs) / 1_000_000);
   }
   span.attribute("db.checkpoint_force", sample.force);
+  span.attribute("db.checkpoint_retry", sample.retry);
   span.attribute("db.checkpoint_busy", sample.busy);
   span.attribute("db.wal_log_before", sample.logBefore);
   span.attribute("db.wal_checkpointed_before", sample.checkpointedBefore);
@@ -962,8 +968,10 @@ let db;
 let frames;
 let passive;
 let deadline;
+let retryTimer;
+let retryDelay = 0;
 let lastAttempt = 0;
-const check = (force) => {
+const check = (force, retry) => {
   if (db === undefined) {
     db = new DatabaseSync(workerData.filename);
     db.exec("PRAGMA busy_timeout = 15000;");
@@ -976,7 +984,8 @@ const check = (force) => {
   // While a reader pins the WAL, count new frames instead of retrying on every writer reply.
   if (state.log >= 0 && state.log < lastAttempt) lastAttempt = 0;
   const added = state.log - Math.max(state.checkpointed, lastAttempt);
-  const attempted = added >= workerData.frames || (force && state.log > state.checkpointed);
+  const attempted =
+    added >= workerData.frames || ((force || retry) && state.log > state.checkpointed);
   if (attempted) {
     lastAttempt = state.log;
     const before = state;
@@ -990,6 +999,7 @@ const check = (force) => {
       startedAtMs,
       durationNs,
       force,
+      retry,
       busy: result.busy,
       logBefore: before.log,
       checkpointedBefore: before.checkpointed,
@@ -997,6 +1007,18 @@ const check = (force) => {
       checkpointedAfter: state.checkpointed,
     });
     if (state.log >= 0 && state.log < lastAttempt) lastAttempt = 0;
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+    const backlog = state.log - state.checkpointed;
+    if (backlog >= workerData.frames || (result.busy && backlog > 0)) {
+      // Any movement counts, including a lower count after the WAL restarted.
+      const progressed = state.checkpointed !== before.checkpointed;
+      retryDelay =
+        progressed || retryDelay === 0
+          ? workerData.retryMinMs
+          : Math.min(retryDelay * 2, workerData.retryMaxMs);
+      retryTimer = setTimeout(() => run(false, true), retryDelay);
+    } else retryDelay = 0;
   }
   const pending = state.busy || state.log > state.checkpointed;
   if (force || attempted || !pending) {
@@ -1005,12 +1027,17 @@ const check = (force) => {
   }
   // Retry even if a reader pinned frame zero and writes have stopped.
   if (pending) deadline ??= setTimeout(() => run(true), workerData.maxAgeMs);
-  else lastAttempt = 0;
+  else {
+    lastAttempt = 0;
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+    retryDelay = 0;
+  }
   parentPort.postMessage({ type: "checked", log: state.log, checkpointed: state.checkpointed });
 };
-const run = (force) => {
+const run = (force, retry = false) => {
   try {
-    check(force);
+    check(force, retry);
   } catch (error) {
     parentPort.postMessage({ type: "failed", message: String(error && error.message ? error.message : error) });
   }
@@ -1051,6 +1078,8 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
           filename,
           frames: CHECKPOINT_FRAMES,
           maxAgeMs,
+          retryMinMs: CHECKPOINT_RETRY_MIN_MS,
+          retryMaxMs: CHECKPOINT_RETRY_MAX_MS,
           fullfsync,
         },
       }),
