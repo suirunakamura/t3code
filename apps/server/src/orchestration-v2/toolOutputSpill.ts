@@ -40,18 +40,49 @@ function utf8Head(bytes: Buffer, maxBytes: number): string {
   return bytes.toString("utf8", 0, end);
 }
 
-function readIfPresent(path: string): Buffer | undefined {
+/** Blob names are SHA-256 digests; anything else must never become a path. */
+const BLOB_NAME = /^[a-f0-9]{64}$/;
+
+/** Only a regular file of the expected size is opened, so a FIFO or a huge file cannot stall a read. */
+function isBlobFile(path: string, byteLength: number): boolean {
+  const stats = NodeFS.lstatSync(path);
+  return stats.isFile() && stats.size === byteLength;
+}
+
+function readIfPresent(path: string, byteLength: number): Buffer | undefined {
   try {
-    return NodeFS.readFileSync(path);
+    return isBlobFile(path, byteLength) ? NodeFS.readFileSync(path) : undefined;
   } catch {
     return undefined;
+  }
+}
+
+/** Whether the file still hashes to its name, read in chunks so its size costs no memory. */
+function hasIntactBlob(path: string, sha256: string, byteLength: number): boolean {
+  try {
+    if (!isBlobFile(path, byteLength)) return false;
+    const hash = NodeCrypto.createHash("sha256");
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    const file = NodeFS.openSync(path, "r");
+    try {
+      let read = NodeFS.readSync(file, chunk);
+      while (read > 0) {
+        hash.update(chunk.subarray(0, read));
+        read = NodeFS.readSync(file, chunk);
+      }
+    } finally {
+      NodeFS.closeSync(file);
+    }
+    return hash.digest("hex") === sha256;
+  } catch {
+    return false;
   }
 }
 
 /** Durable before it returns: the row that drops the full text is written afterwards. */
 function writeBlob(directory: string, sha256: string, bytes: Buffer): boolean {
   const target = NodePath.join(directory, sha256);
-  if (readIfPresent(target)?.equals(bytes) === true) return true;
+  if (readIfPresent(target, bytes.length)?.equals(bytes) === true) return true;
   const temporary = `${target}.${NodeCrypto.randomUUID()}.tmp`;
   try {
     NodeFS.mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -120,18 +151,33 @@ export const makeToolOutputSpill = Effect.gen(function* () {
     return payload === event.payload ? event : { ...event, payload };
   };
 
+  /** Where a reference's file would be, unless the reference cannot name one. */
+  const blobPath = (sha256: string) =>
+    directory === undefined || !BLOB_NAME.test(sha256)
+      ? undefined
+      : NodePath.join(directory, sha256);
+
+  /** Whether restoring this reference would yield the full output. */
+  const canRestore = (sha256: string, byteLength: number): boolean => {
+    const path = blobPath(sha256);
+    return path !== undefined && hasIntactBlob(path, sha256, byteLength);
+  };
+
   /** The full output again, or the preview with a marker when its file cannot be trusted. */
   const restoreItem = <T extends OrchestrationV2TurnItem>(item: T): T => {
     if (item.type !== "command_execution" || item.outputRef === undefined) return item;
     const { sha256, byteLength } = item.outputRef;
-    const bytes =
-      directory === undefined ? undefined : readIfPresent(NodePath.join(directory, sha256));
+    const path = blobPath(sha256);
+    const bytes = path === undefined ? undefined : readIfPresent(path, byteLength);
     if (bytes === undefined || bytes.length !== byteLength || sha256Of(bytes) !== sha256) {
-      return { ...item, output: `${item.output ?? ""}${SPILLED_OUTPUT_UNAVAILABLE_MARKER}` };
+      // The reference stays for when the file returns, so a second restore must not mark again.
+      return item.output?.endsWith(SPILLED_OUTPUT_UNAVAILABLE_MARKER)
+        ? item
+        : { ...item, output: `${item.output ?? ""}${SPILLED_OUTPUT_UNAVAILABLE_MARKER}` };
     }
     const { outputRef: _outputRef, ...stored } = item;
     return { ...stored, output: bytes.toString("utf8") } as T;
   };
 
-  return { spillItem, spillEvent, restoreItem };
+  return { spillItem, spillEvent, restoreItem, canRestore };
 });

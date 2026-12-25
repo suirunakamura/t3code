@@ -7497,9 +7497,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
             if (key.bytes === null && mode === "switch")
               options.skip(TurnItemId.make(key.turn_item_id));
             else
-              visit(
-                toolOutput.restoreItem(yield* decodeTurnItemPayload(payloads.get(key.rowid)!)),
-              );
+              visit(toolOutput.restoreItem(yield* decodeTurnItemPayload(payloads.get(key.rowid)!)));
           }
         }
       },
@@ -8953,7 +8951,12 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
       threadId,
       limit,
     ) =>
-      sql<{ bytes: number }>`
+      sql<{
+        sha256: string | null;
+        byteLength: number | null;
+        items: number;
+        bytes: number;
+      }>`
         WITH tool_rows AS (
           SELECT payload_json FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ${threadId}
@@ -8966,29 +8969,39 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
               WHERE thread_id = ${threadId} AND status = 'rolled_back'
             ))
         )
-        SELECT CASE
-          WHEN (
-            SELECT COALESCE(SUM(octet_length(payload_json) + CASE WHEN json_valid(payload_json)
-              THEN COALESCE(json_extract(payload_json, '$.outputRef.byteLength'), 0) ELSE 0 END), 0)
-            FROM tool_rows
-          ) <= ${limit}
-            THEN 0
-          ELSE (
-            -- json_valid is false past SQLite's nesting limit, where json_tree would fail.
-            -- A spilled output counts by its file's size, not by the stored preview.
-            SELECT COALESCE(SUM(CASE WHEN json_valid(payload_json) THEN COALESCE(
-              json_extract(payload_json, '$.outputRef.byteLength'),
-              (
-                SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
-                FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
-                WHERE leaf.type = 'text'
-              )
-            ) ELSE 0 END), 0)
-            FROM tool_rows
-          )
-        END AS bytes
+        -- json_valid is false past SQLite's nesting limit, where json_tree would fail.
+        SELECT
+          CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.outputRef.sha256') END AS sha256,
+          CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.outputRef.byteLength') END AS byteLength,
+          COUNT(*) AS items,
+          COALESCE(SUM(CASE WHEN json_valid(payload_json) THEN (
+            SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
+            FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
+            WHERE leaf.type = 'text'
+          ) ELSE 0 END), 0) AS bytes
+        FROM tool_rows
+        WHERE (
+          SELECT COALESCE(SUM(octet_length(payload_json) + CASE WHEN json_valid(payload_json)
+            THEN COALESCE(json_extract(payload_json, '$.outputRef.byteLength'), 0) ELSE 0 END), 0)
+          FROM tool_rows
+        ) > ${limit}
+        GROUP BY 1, 2
       `.pipe(
-        Effect.map((rows) => rows[0]?.bytes ?? 0),
+        Effect.map((rows) => {
+          // A spilled output counts by its file's size only while that file can be restored;
+          // otherwise by the stored preview, so a missing file never rejects the export.
+          let floor = rows.reduce((sum, row) => sum + row.bytes, 0);
+          for (const row of rows) {
+            if (floor > limit) break;
+            if (row.sha256 === null || row.byteLength === null) continue;
+            if (toolOutput.canRestore(row.sha256, row.byteLength)) {
+              floor += row.byteLength * row.items - row.bytes;
+            }
+          }
+          return floor;
+        }),
         Effect.mapError(controlReadError(threadId)),
       );
     const getRunCount: ProjectionStoreV2Shape["getRunCount"] = (threadId) =>
