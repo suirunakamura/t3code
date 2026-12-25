@@ -263,6 +263,28 @@ const make = Effect.gen(function* () {
       yield* showIssue(input.issue, launched.threadId);
       return { threadId: launched.threadId, turnId: run.id };
     }),
+    started: Effect.fn("WorkflowAgentThreads.started")(function* ({ key, origin }) {
+      // `start` gives the thread and its first message the same id.
+      const id = yield* idOf(key);
+      const threadId = ThreadId.make(id);
+      const shell = yield* threads
+        .getThreadShell(threadId)
+        .pipe(Effect.mapError(failed("Could not read the thread")));
+      if (shell === null || shell.deletedAt !== null) return Option.none();
+      if (shell.workflowRun?.runId !== origin.runId || shell.workflowRun.step !== origin.step) {
+        return yield* new WorkflowAgentError({
+          reason: `Thread ${id} does not belong to step ${origin.step} of run ${origin.runId}.`,
+        });
+      }
+      const records = yield* threads
+        .getThreadRecords(threadId, ["runs"])
+        .pipe(Effect.mapError(failed("Could not read the thread's turns")));
+      const run = records.runs.find((candidate) => candidate.userMessageId === id);
+      if (run === undefined) {
+        return yield* new WorkflowAgentError({ reason: `Thread ${id} has no turn for its step.` });
+      }
+      return Option.some({ threadId: id, turnId: run.id });
+    }),
     result: Effect.fn("WorkflowAgentThreads.result")(function* (turn, options) {
       const environment = elsewhere(turn.environment);
       if (environment !== undefined) return yield* linked.result(turn, environment, options);
@@ -385,6 +407,9 @@ const make = Effect.gen(function* () {
   return WorkflowAgents.of({
     start: Effect.fnUntraced(function* (input) {
       return yield* withoutRoutineSpans(agents.start(input));
+    }),
+    started: Effect.fnUntraced(function* (input) {
+      return yield* withoutRoutineSpans(agents.started!(input));
     }),
     result: Effect.fnUntraced(function* (turn, options) {
       return yield* withoutRoutineSpans(agents.result(turn, options));

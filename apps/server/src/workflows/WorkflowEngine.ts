@@ -62,7 +62,7 @@ import {
 import { issueReference, noteFor, stepReferences, subjectSet } from "./runReferences.ts";
 import { forStep, KeyValues, layerKeyValues, EngineLink, layerEngineLink } from "./stepServices.ts";
 import { WorkflowAgents } from "./WorkflowAgents.ts";
-import { answerProblem, settleTurn, TurnEnd, TurnWatch } from "./workflowAgent.ts";
+import { answerProblem, settleTurn, turnKey, TurnEnd, TurnWatch } from "./workflowAgent.ts";
 import {
   type Issue,
   isSettled,
@@ -161,6 +161,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   const scope = yield* Scope.Scope;
   const agents = yield* WorkflowAgents;
   const stopTurn = plain(agents.interrupt);
+  const startedTurn = agents.started === undefined ? undefined : plain(agents.started);
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const context = yield* Effect.context<WorkflowEngine.WorkflowEngine>();
@@ -1464,10 +1465,42 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     ).pipe(Effect.ignore);
   });
 
+  /**
+   * A start cut short can leave a turn its step never recorded, which would go on unstopped.
+   * Records it, and returns the steps whose turn could not be looked up.
+   */
+  const recordStarted = Effect.fn("WorkflowEngine.recordStarted")(function* (runId: string) {
+    if (startedTurn === undefined) return [];
+    return yield* Effect.filter(yield* store.unrecordedAgentSteps(runId), (name) =>
+      Effect.gen(function* () {
+        // Only a first turn can be missing: a later one follows a turn the step did record.
+        const found = yield* startedTurn({
+          key: turnKey(runId, name, "0"),
+          origin: { runId, step: name },
+        }).pipe(Effect.result);
+        if (Result.isFailure(found)) {
+          yield* Effect.logWarning("Could not look up a workflow agent's turn to stop it", {
+            runId,
+            step: name,
+            error: found.failure,
+          });
+          return true;
+        }
+        if (Option.isSome(found.success)) {
+          const turn = found.success.value;
+          yield* store.stepThread(runId, name, turn.threadId, null, turn.turnId, true);
+        }
+        return false;
+      }),
+    );
+  });
+
   /** A step in flight cannot be interrupted, so the agent it waits on is stopped instead. */
   const stopSteps = Effect.fn("WorkflowEngine.stopSteps")(function* (runId: string) {
     // A launch already in flight can still record its turn after the run is cancelled.
     const idleBeforeStops = !link.inFlight.busy(runId);
+    // A start still in flight records its own turn.
+    const unresolved = idleBeforeStops ? yield* recordStarted(runId) : [];
     const threads = yield* store.runningThreads(runId);
     const stopped = yield* Effect.filter(
       threads,
@@ -1494,6 +1527,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       END_STEP,
       stopped,
       idleBeforeStops && !link.inFlight.busy(runId),
+      unresolved,
     );
   });
 
