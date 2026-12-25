@@ -1405,7 +1405,7 @@ export const make = Effect.gen(function* () {
       const workflows = yield* sql<{ workflow: string }>`
         SELECT DISTINCT workflow FROM workflow_runs INDEXED BY workflow_runs_skipped
         WHERE status = 'skipped' AND parent_run_id IS NULL
-      `;
+      `.pipe(NodeSqliteClient.readOnly);
       let deleted = 0;
       let last: string | undefined;
       // Each batch commits on its own, so a later failure must not hide the earlier deletions.
@@ -1421,19 +1421,29 @@ export const make = Effect.gen(function* () {
                   INDEXED BY workflow_runs_skipped
                   WHERE workflow = ${workflow} AND status = 'skipped' AND parent_run_id IS NULL
                   ORDER BY started_at DESC, rowid DESC LIMIT 1 OFFSET ${kept - 1}
-                `;
+                `.pipe(NodeSqliteClient.readOnly);
           if (newest === undefined) continue;
-          const ids = (yield* sql<{ run_id: string }>`
-            SELECT run_id FROM workflow_runs r INDEXED BY workflow_runs_skipped
-            WHERE workflow = ${workflow} AND status = 'skipped' AND parent_run_id IS NULL
+          const prunable = sql`
+            workflow = ${workflow} AND status = 'skipped' AND parent_run_id IS NULL
               AND (started_at, rowid) < (${newest.started_at}, ${newest.id})
               AND ended_at IS NOT NULL AND engine_pruned_at IS NOT NULL
               AND NOT EXISTS (SELECT 1 FROM workflow_runs c WHERE c.parent_run_id = r.run_id)
+          `;
+          const candidates = (yield* sql<{ run_id: string }>`
+            SELECT run_id FROM workflow_runs r INDEXED BY workflow_runs_skipped
+            WHERE ${prunable}
             ORDER BY started_at, rowid LIMIT ${limit - deleted}
-          `).map((row) => row.run_id);
-          if (ids.length === 0) continue;
-          yield* sql.withTransaction(
+          `.pipe(NodeSqliteClient.readOnly)).map((row) => row.run_id);
+          if (candidates.length === 0) continue;
+          const ids = yield* sql.withTransaction(
             Effect.gen(function* () {
+              // Read outside the write transaction, so a candidate may have changed since.
+              const ids = (yield* sql<{ run_id: string }>`
+                SELECT run_id FROM workflow_runs r
+                WHERE ${sql.in("run_id", candidates)} AND ${prunable}
+                ORDER BY started_at, rowid
+              `).map((row) => row.run_id);
+              if (ids.length === 0) return ids;
               yield* sql`
                 INSERT INTO workflow_opened_run_receipts (workflow, idempotency_key)
                 SELECT workflow, idempotency_key FROM workflow_runs
@@ -1444,10 +1454,11 @@ export const make = Effect.gen(function* () {
               yield* sql`DELETE FROM workflow_marks WHERE ${sql.in("run_id", ids)}`;
               yield* sql`DELETE FROM workflow_run_references WHERE ${sql.in("run_id", ids)}`;
               yield* sql`DELETE FROM workflow_runs WHERE ${sql.in("run_id", ids)}`;
+              return ids;
             }),
           );
           deleted += ids.length;
-          last = ids.at(-1);
+          last = ids.at(-1) ?? last;
         }
         return deleted;
       }).pipe(
@@ -1889,14 +1900,14 @@ export const make = Effect.gen(function* () {
         SELECT 1 FROM workflow_opened_run_receipts
         WHERE workflow = ${workflow} AND idempotency_key = ${key}
         LIMIT 1
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows.length > 0;
     }),
     runPruned: Effect.fn("WorkflowStore.runPruned")(function* (workflow, key) {
       const rows = yield* sql`
         SELECT 1 FROM workflow_opened_run_receipts
         WHERE workflow = ${workflow} AND idempotency_key = ${key}
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows.length > 0;
     }),
     runByKey: Effect.fn("WorkflowStore.runByKey")(function* (workflow, key) {
