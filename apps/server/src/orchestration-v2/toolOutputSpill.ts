@@ -93,12 +93,20 @@ async function readIntactBlob(
   }
 }
 
-async function syncDirectory(directory: string): Promise<void> {
-  const folder = await NodeFS.promises.open(directory, "r");
-  try {
-    await folder.sync();
-  } finally {
-    await folder.close();
+/**
+ * Syncs `<stateDir>/blobs/tool-output`, `blobs` and `stateDir`: a new directory survives a crash
+ * only once its parent is synced too. A run that reuses a blob cannot tell whether that happened.
+ */
+async function syncBlobDirectories(directory: string): Promise<void> {
+  const parent = NodePath.dirname(directory);
+  // The set drops repeats, which appear when a parent is already the filesystem root.
+  for (const path of new Set([directory, parent, NodePath.dirname(parent)])) {
+    const folder = await NodeFS.promises.open(path, "r");
+    try {
+      await folder.sync();
+    } finally {
+      await folder.close();
+    }
   }
 }
 
@@ -128,7 +136,7 @@ async function storeBlob(
 ): Promise<boolean> {
   if ((await readIntactBlob(target, sha256, bytes.length, 0)) !== undefined) {
     // The file may come from a rename that was never synced, such as one cut short by a restart.
-    return syncDirectory(directory).then(
+    return syncBlobDirectories(directory).then(
       () => true,
       () => false,
     );
@@ -144,7 +152,7 @@ async function storeBlob(
       await file.close();
     }
     await NodeFS.promises.rename(temporary, target);
-    await syncDirectory(directory);
+    await syncBlobDirectories(directory);
     return true;
   } catch {
     // A leftover temporary file is never read.
