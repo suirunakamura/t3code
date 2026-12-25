@@ -17,6 +17,7 @@ import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../config.ts";
 
@@ -28,10 +29,17 @@ const DEFAULT_THRESHOLD_BYTES = 64 * 1024;
 export const ORPHAN_BLOB_MIN_AGE_MS = 60 * 60 * 1000;
 /** Suffix of the marker that keeps a blob whose rows moved to an archive database. */
 const PIN_SUFFIX = ".archived";
+/** Present once every blob older than orphan removal has its keep marker. */
+const GC_EPOCH_NAME = ".gc-epoch";
 const DEFAULT_PREVIEW_BYTES = 4096;
 
 export const SPILLED_OUTPUT_UNAVAILABLE_MARKER =
   "\n[Only a preview is shown: the full output file is missing or damaged.]";
+
+class ToolOutputEpochError extends Schema.TaggedError<ToolOutputEpochError>()(
+  "ToolOutputEpochError",
+  { cause: Schema.Defect() },
+) {}
 
 const byteSetting = (name: string) =>
   Effect.gen(function* () {
@@ -125,6 +133,47 @@ async function syncBlobDirectories(directory: string): Promise<void> {
   }
 }
 
+/**
+ * Blobs written before orphan removal existed may be referenced only by an archive database at any
+ * path, so the first run marks all of them to be kept. The epoch file is created after the markers
+ * are durable; its presence means they are.
+ */
+async function startGcEpoch(directory: string): Promise<void> {
+  const epoch = NodePath.join(directory, GC_EPOCH_NAME);
+  const started = await NodeFS.promises.lstat(epoch).then(
+    () => true,
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    },
+  );
+  if (started) return;
+  await NodeFS.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+  const entries = await NodeFS.promises.readdir(directory, { withFileTypes: true });
+  // pinBlobs ignores names that are not digests.
+  await pinBlobs(
+    directory,
+    entries.filter((entry) => entry.isFile()).map((entry) => entry.name),
+  );
+  await NodeFS.promises.writeFile(epoch, "", { flag: "a", mode: 0o600 });
+  await syncBlobDirectories(directory);
+}
+
+/** One run per directory, shared by writes and orphan removal. A failure is retried. */
+const gcEpochs = new Map<string, Promise<void>>();
+
+function ensureGcEpoch(directory: string): Promise<void> {
+  let epoch = gcEpochs.get(directory);
+  if (epoch === undefined) {
+    epoch = startGcEpoch(directory).catch((error: unknown) => {
+      gcEpochs.delete(directory);
+      throw error;
+    });
+    gcEpochs.set(directory, epoch);
+  }
+  return epoch;
+}
+
 /** Writes not yet settled, by target path, so no caller sees a rename before its directory sync. */
 const inFlightWrites = new Map<string, Promise<boolean>>();
 
@@ -141,9 +190,14 @@ function writeBlob(
   const target = NodePath.join(directory, sha256);
   const pending = inFlightWrites.get(target);
   if (pending !== undefined) return pending;
-  const write = storeBlob(directory, target, sha256, bytes, nowMs).finally(() => {
-    inFlightWrites.delete(target);
-  });
+  // The epoch starts before any new blob lands. If it fails, the write goes on: removal stays off
+  // until a later attempt succeeds, and that attempt keeps this blob too.
+  const write = ensureGcEpoch(directory)
+    .catch(() => undefined)
+    .then(() => storeBlob(directory, target, sha256, bytes, nowMs))
+    .finally(() => {
+      inFlightWrites.delete(target);
+    });
   inFlightWrites.set(target, write);
   return write;
 }
@@ -229,7 +283,7 @@ async function removeStaleBlob(target: string, cutoffMs: number): Promise<boolea
   }
 }
 
-/** Unpinned blob files old enough to remove. Symlinks, directories and temporary files are left. */
+/** Unmarked, unheld blob files old enough to remove. Symlinks, directories and temporary files are left. */
 async function listStaleBlobs(directory: string, cutoffMs: number): Promise<Set<string>> {
   const entries = await NodeFS.promises.readdir(directory, { withFileTypes: true }).catch(() => []);
   const names = new Set(entries.map((entry) => entry.name));
@@ -240,7 +294,11 @@ async function listStaleBlobs(directory: string, cutoffMs: number): Promise<Set<
     const stats = await NodeFS.promises
       .lstat(NodePath.join(directory, entry.name))
       .catch(() => undefined);
-    if (stats !== undefined && stats.mtimeMs <= cutoffMs) stale.add(entry.name);
+    if (stats === undefined || stats.mtimeMs > cutoffMs) continue;
+    // A blob held now may commit and release after the reference scan has passed its row.
+    if (pinnedBlobs.has(entry.name)) continue;
+    if (inFlightWrites.has(NodePath.join(directory, entry.name))) continue;
+    stale.add(entry.name);
   }
   return stale;
 }
@@ -254,6 +312,11 @@ export const removeOrphanBlobs = Effect.fn("toolOutputSpill.removeOrphanBlobs")(
   readReferenced: (candidates: ReadonlySet<string>) => Effect.Effect<ReadonlySet<string>, E, R>,
 ) {
   const cutoffMs = (yield* Clock.currentTimeMillis) - ORPHAN_BLOB_MIN_AGE_MS;
+  // Without the epoch, older blobs are unmarked, so its failure removes nothing.
+  yield* Effect.tryPromise({
+    try: () => ensureGcEpoch(directory),
+    catch: (cause) => new ToolOutputEpochError({ cause }),
+  });
   const candidates = yield* Effect.promise(() => listStaleBlobs(directory, cutoffMs));
   if (candidates.size === 0) return 0;
   const referenced = yield* readReferenced(candidates);
