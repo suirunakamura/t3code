@@ -10,16 +10,19 @@ const positive = (value: string | undefined, fallback: number): number => {
   return value !== undefined && Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 };
 
+// Starting value, not a measured limit: tune it from observed database waits.
+const DEFAULT_MAX_ACTIVE_DELEGATED_RUNS = 6;
 const DEFAULT_DELEGATED_MAX_WAIT_MS = 600_000;
 
 /**
- * Cap on delegated runs that execute at the same time. Unset means no cap.
+ * Cap on delegated runs that execute at the same time. Set the max to 0 to turn it off.
  * Turns the user starts are never counted or held.
  */
 export const delegatedRunCap = (env: NodeJS.ProcessEnv) => {
   if (env.T3_ADMISSION_CONTROL_ENABLED === "0") return undefined;
-  const max = Math.floor(positive(env.T3_ADMISSION_MAX_ACTIVE_DELEGATED_RUNS, 0));
-  if (max < 1) return undefined;
+  const configured = env.T3_ADMISSION_MAX_ACTIVE_DELEGATED_RUNS;
+  if (configured?.trim() === "0") return undefined;
+  const max = Math.max(1, Math.floor(positive(configured, DEFAULT_MAX_ACTIVE_DELEGATED_RUNS)));
   return {
     max,
     // A parent can wait for its child, so a full cap must still let one start through.
