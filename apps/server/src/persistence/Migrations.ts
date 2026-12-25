@@ -471,6 +471,7 @@ const migrationEntries = [
     () => import("./Migrations/161_TimelineHistoryReadIndexes.ts"),
   ],
   [162, "FourTimestampsRecording", () => import("./Migrations/162_FourTimestampsRecording.ts")],
+  [163, "WorkflowStepAttempts", () => import("./Migrations/163_WorkflowStepAttempts.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

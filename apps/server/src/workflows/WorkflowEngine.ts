@@ -53,6 +53,7 @@ import {
   engineTag,
   engineWorkflow,
   layerDefinition,
+  recordAttemptFailure,
   text,
   wakeOf,
   type Woke,
@@ -947,10 +948,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       ) {
         return;
       }
-      yield* store.stepStarted(row.run_id, END_STEP, "step");
       const payloadCodec = Schema.toCodecJson(definition.payload);
       const decode = Schema.decodeEffect(payloadCodec);
-      yield* decode(row.input_json === null ? null : WorkflowStore.jsonValue(row.input_json)).pipe(
+      const cleanup = decode(
+        row.input_json === null ? null : WorkflowStore.jsonValue(row.input_json),
+      ).pipe(
         Effect.flatMap((input) =>
           withoutRoutineSpans(
             onEnd(input as never, {
@@ -963,11 +965,22 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         Effect.provideContext(forStep(store, keyValues, link, forge, row.run_id, END_STEP)),
         // The sweep that runs it reads the engine's BigInts; the cleanup's own code must not.
         Effect.provideService(SqlClient.SafeIntegers, false),
-        Effect.matchCauseEffect({
-          onSuccess: () => store.stepEnded(row.run_id, END_STEP, "completed", null),
-          onFailure: (cause) =>
-            store.stepEnded(row.run_id, END_STEP, "failed", text(Cause.squash(cause))),
-        }),
+      );
+      yield* Effect.uninterruptibleMask((restore) =>
+        Effect.flatMap(store.stepStarted(row.run_id, END_STEP, "step"), (attempt) =>
+          restore(
+            cleanup.pipe(
+              Effect.onErrorIf(Cause.hasInterruptsOnly, (cause) =>
+                recordAttemptFailure(store, row.run_id, END_STEP, attempt, cause),
+              ),
+              Effect.matchCauseEffect({
+                onSuccess: () => store.stepEnded(row.run_id, END_STEP, "completed", null),
+                onFailure: (cause) =>
+                  store.stepEnded(row.run_id, END_STEP, "failed", text(Cause.squash(cause))),
+              }),
+            ),
+          ),
+        ),
       );
     }).pipe(Effect.ensuring(Effect.sync(() => ending.delete(row.run_id))));
   });
@@ -1618,7 +1631,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     withdraw,
     get: Effect.fn("Workflows.get")(function* (runId) {
       const row = yield* requireRun(runId);
-      const steps = yield* store.steps(runId);
+      const steps = yield* store.steps(runId, true);
       const children = yield* store.children(runId, "all", "preview");
       return {
         run: toRun(row),
@@ -1630,6 +1643,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           kind: step.kind,
           status: step.status,
           attempts: Number(step.attempts),
+          attemptHistory:
+            step.attempt_history_json === undefined
+              ? []
+              : WorkflowStore.attemptHistory(step.attempt_history_json),
           detail: step.detail,
           threadId: step.thread_id,
           environmentId: step.environment_id,

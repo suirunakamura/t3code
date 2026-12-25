@@ -17,6 +17,7 @@ import {
   type InRun,
   journaled,
   jsonSchemaOf,
+  recordAttemptFailure,
   type StepFailed,
   text,
   waitAs,
@@ -41,6 +42,10 @@ export interface AgentThread {
 }
 
 const CORRECTIONS = 2;
+const StartedAgentTurn = Schema.Struct({
+  ...AgentTurn.fields,
+  stepAttempt: Schema.optional(Schema.Number),
+});
 
 export interface AgentOptions<A, I> extends AgentLaunch {
   readonly brief: string;
@@ -420,10 +425,16 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
       run,
       name,
       `agent/${name}/${round}/start`,
-      AgentTurn,
-      Effect.andThen(
-        run.store.stepStarted(run.runId, name, "agent"),
-        start(`${round}`, options.brief, options.thread),
+      StartedAgentTurn,
+      Effect.uninterruptibleMask((restore) =>
+        Effect.flatMap(run.store.stepStarted(run.runId, name, "agent"), (stepAttempt) =>
+          restore(start(`${round}`, options.brief, options.thread)).pipe(
+            Effect.onError((cause) =>
+              recordAttemptFailure(run.store, run.runId, name, stepAttempt, cause),
+            ),
+            Effect.map((turn) => ({ ...turn, stepAttempt })),
+          ),
+        ),
       ),
     );
     // Counted from the step's first turn, so corrections do not buy more time.
@@ -502,7 +513,16 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
     // or on the same thread for a step that continues one, since only that thread has its project.
     // Anything else is not tried again behind a person's back: one they stopped, one that never
     // started, or one that did its work and would not give its result, which may have acted.
-    if (round % 2 === 0 && died && !lingers) continue;
+    if (round % 2 === 0 && died && !lingers) {
+      const stepAttempt = firstTurn.stepAttempt;
+      if (stepAttempt !== undefined) {
+        yield* Activity.make({
+          name: `agent/${name}/${round}/retry`,
+          execute: run.store.stepAttemptFailed(run.runId, name, stepAttempt, "failed", problem),
+        });
+      }
+      continue;
+    }
     if (onFailure === "return") {
       yield* journaled(
         run,

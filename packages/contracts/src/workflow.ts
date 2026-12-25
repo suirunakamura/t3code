@@ -79,12 +79,23 @@ export const WorkflowRun = Schema.Struct({
 });
 export type WorkflowRun = typeof WorkflowRun.Type;
 
+export const WorkflowStepAttempt = Schema.Struct({
+  attempt: Schema.Number,
+  startedAt: Schema.String,
+  finishedAt: Schema.NullOr(Schema.String),
+  status: Schema.Literals(["running", "completed", "failed", "aborted", "orphaned", "cancelled"]),
+  failureReason: Schema.NullOr(Schema.String),
+});
+export type WorkflowStepAttempt = typeof WorkflowStepAttempt.Type;
+
 export const WorkflowStep = Schema.Struct({
   name: Schema.String,
   // A sleep's `detail` is when it wakes, as an ISO time. A `queue` step waits for a place in a pool.
   kind: Schema.Literals(["step", "wait", "agent", "ask", "sleep", "queue"]),
   status: Schema.Literals(["running", "completed", "failed"]),
   attempts: Schema.Number,
+  /** Recorded attempts in order. Attempts before history was enabled can be missing. */
+  attemptHistory: Schema.optional(Schema.Array(WorkflowStepAttempt)),
   detail: Schema.NullOr(Schema.String),
   /** The thread an agent step ran in. */
   threadId: Schema.NullOr(Schema.String),

@@ -60,6 +60,15 @@ const printRun = Effect.fn("cli.workflow.printRun")(function* (
         step.detail === null ? "" : `  ${step.detail}`
       }`,
     );
+    if (step.attempts > 1) {
+      for (const attempt of step.attemptHistory ?? []) {
+        yield* Console.log(
+          `    #${attempt.attempt}  ${attempt.status}  ${attempt.startedAt}${
+            attempt.finishedAt === null ? "" : ` → ${attempt.finishedAt}`
+          }${attempt.failureReason === null ? "" : `  ${attempt.failureReason}`}`,
+        );
+      }
+    }
   }
   if (result.run.result !== null) yield* printJson(result.run.result);
 });
