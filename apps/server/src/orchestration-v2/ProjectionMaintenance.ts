@@ -139,20 +139,21 @@ const readToolOutputRetention = () => {
     0,
     MAX_TOOL_OUTPUT_RETENTION_DAYS * 24 * 60,
   );
-  const thresholdBytes = readInteger(
-    "T3_SQLITE_LARGE_OUTPUT_THRESHOLD_BYTES",
-    MIN_LARGE_OUTPUT_THRESHOLD_BYTES,
-    Number.MAX_SAFE_INTEGER,
-  );
+  // The default applies only when the threshold is unset. A bad value turns early truncation off.
+  const thresholdBytes =
+    process.env.T3_SQLITE_LARGE_OUTPUT_THRESHOLD_BYTES === undefined
+      ? DEFAULT_LARGE_OUTPUT_THRESHOLD_BYTES
+      : readInteger(
+          "T3_SQLITE_LARGE_OUTPUT_THRESHOLD_BYTES",
+          MIN_LARGE_OUTPUT_THRESHOLD_BYTES,
+          Number.MAX_SAFE_INTEGER,
+        );
   return {
     history: Duration.days(days ?? DEFAULT_TOOL_OUTPUT_RETENTION_DAYS),
     large:
-      minutes === undefined
+      minutes === undefined || thresholdBytes === undefined
         ? undefined
-        : {
-            history: Duration.minutes(minutes),
-            thresholdBytes: thresholdBytes ?? DEFAULT_LARGE_OUTPUT_THRESHOLD_BYTES,
-          },
+        : { history: Duration.minutes(minutes), thresholdBytes },
   };
 };
 
@@ -940,21 +941,26 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const resultsSequences = rows
           .filter((row) => row.item_type === "file_search" || row.item_type === "web_search")
           .map((row) => row.sequence);
+        // The projected item may have changed since the read, so ask again in the write.
         if (outputSequences.length > 0) {
-          yield* sql`
+          const updated = yield* sql`
             UPDATE orchestration_events
             SET payload_json = json_remove(payload_json, '$.output')
             WHERE ${sql.in("sequence", outputSequences)}
+              AND ${options.matching}
+            RETURNING sequence
           `;
-          truncatedEventCount += outputSequences.length;
+          truncatedEventCount += updated.length;
         }
         if (resultsSequences.length > 0) {
-          yield* sql`
+          const updated = yield* sql`
             UPDATE orchestration_events
             SET payload_json = json_remove(payload_json, '$.results')
             WHERE ${sql.in("sequence", resultsSequences)}
+              AND ${options.matching}
+            RETURNING sequence
           `;
-          truncatedEventCount += resultsSequences.length;
+          truncatedEventCount += updated.length;
         }
         const pageFull = rows.length === TRUNCATE_BATCH_SIZE;
         const nextSequence = pageFull ? rows.at(-1)!.sequence : windowEnd;
