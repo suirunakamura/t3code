@@ -89,6 +89,10 @@ const startCommand = Command.make("start", {
       "Required. Names this run: starting again with the same key is the same run, not a second one.",
     ),
   ),
+  owner: Flag.String("owner").pipe(
+    Flag.optional,
+    Flag.withDescription("Who the run belongs to. Defaults to thread:<id> inside a thread."),
+  ),
   json: jsonFlag,
 }).pipe(
   Command.withDescription("Start a workflow run and print it."),
@@ -98,12 +102,20 @@ const startCommand = Command.make("start", {
       if (flags.key.trim() === "") {
         return yield* new ThreadUsageError({ detail: "--key cannot be blank." });
       }
+      const callingThread = (yield* HostProcess.Environment).T3CODE_THREAD_ID?.trim();
+      const owner = Option.getOrElse(flags.owner, () => "").trim();
       yield* withThreadTools(
         flags,
         Effect.fn("cli.workflow.start")(function* (tools) {
           const started = yield* tools.call(
             "t3_workflow",
-            { action: "start", workflow: flags.workflow, input, idempotencyKey: flags.key },
+            {
+              action: "start",
+              workflow: flags.workflow,
+              input,
+              idempotencyKey: flags.key,
+              owner: owner !== "" ? owner : callingThread ? `thread:${callingThread}` : null,
+            },
             RunResult,
           );
           yield* printRun(started, flags.json);
