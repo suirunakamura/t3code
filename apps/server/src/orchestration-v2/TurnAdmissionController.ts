@@ -10,6 +10,23 @@ const positive = (value: string | undefined, fallback: number): number => {
   return value !== undefined && Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 };
 
+const DEFAULT_DELEGATED_MAX_WAIT_MS = 600_000;
+
+/**
+ * Cap on delegated runs that execute at the same time. Unset means no cap.
+ * Turns the user starts are never counted or held.
+ */
+export const delegatedRunCap = (env: NodeJS.ProcessEnv) => {
+  if (env.T3_ADMISSION_CONTROL_ENABLED === "0") return undefined;
+  const max = Math.floor(positive(env.T3_ADMISSION_MAX_ACTIVE_DELEGATED_RUNS, 0));
+  if (max < 1) return undefined;
+  return {
+    max,
+    // A parent can wait for its child, so a full cap must still let one start through.
+    maxWaitMs: positive(env.T3_ADMISSION_MAX_WAIT_MS, DEFAULT_DELEGATED_MAX_WAIT_MS),
+  };
+};
+
 // This builds a reusable stateful controller; it is not an Effect operation itself.
 // oxlint-disable-next-line effecttsgo/effect-fn-opportunity -- the returned effect shares one token bucket
 export const makeTurnAdmissionController = (env: NodeJS.ProcessEnv) => {

@@ -18,6 +18,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -32,6 +33,8 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { forkParked } from "../serverActivation.ts";
+
+import { delegatedRunCap } from "./TurnAdmissionController.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
@@ -406,6 +409,60 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
   EffectOutboxV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const runCap = delegatedRunCap(yield* HostProcess.Environment);
+    if (runCap !== undefined) yield* Effect.logInfo("Delegated run cap is active", runCap);
+    // A delegated start waits while `max` delegated runs are executing. If none was claimed for
+    // `maxWaitMs`, one passes, so parents waiting on children cannot deadlock the queue.
+    // Evaluated inside the claim statement so concurrent workers cannot overshoot.
+    const belowDelegatedRunCap = (now: DateTime.Utc) => {
+      if (runCap === undefined) return sql`1 = 1`;
+      const cutoff = DateTime.formatIso(
+        DateTime.subtractDuration(now, Duration.millis(runCap.maxWaitMs)),
+      );
+      const delegatedThread = sql`(json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+        OR json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL)`;
+      return sql`(
+        candidate.effect_type != 'provider-turn.start'
+        OR NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs r
+          JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+          JOIN orchestration_v2_projection_messages m
+            ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+          WHERE r.run_id = json_extract(candidate.payload_json, '$.runId')
+            AND r.status = 'starting'
+            AND json_extract(m.payload_json, '$.createdBy') = 'agent'
+            AND ${delegatedThread}
+        )
+        OR (
+          SELECT COUNT(*) FROM orchestration_v2_projection_runs r
+          JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+          -- The first term repeats the partial index predicate so SQLite uses that index.
+          WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+            AND (
+              r.status = 'running'
+              OR (r.status = 'starting' AND r.run_id IN (
+                SELECT json_extract(claimed.payload_json, '$.runId')
+                FROM orchestration_v2_effect_outbox claimed
+                WHERE claimed.status = 'running' AND claimed.effect_type = 'provider-turn.start'
+              ))
+            )
+            AND ${delegatedThread}
+        ) < ${runCap.max}
+        OR NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_effect_outbox recent
+          JOIN orchestration_v2_projection_threads t ON t.thread_id = recent.thread_id
+          WHERE recent.effect_type = 'provider-turn.start'
+            AND (
+              (recent.status = 'running' AND recent.updated_at > ${cutoff})
+              -- The IN list repeats the prune index predicate so SQLite uses that index.
+              OR (recent.status IN ('succeeded', 'cancelled')
+                AND recent.status = 'succeeded'
+                AND recent.completed_at > ${cutoff})
+            )
+            AND ${delegatedThread}
+        )
+      )`;
+    };
     const available = {
       control: yield* Queue.dropping<void>(64),
       turns: yield* Queue.dropping<void>(64),
@@ -785,6 +842,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const eligible = sql`
             FROM orchestration_v2_effect_outbox AS candidate
             WHERE ${claimableCandidatePredicate(nowIso, excludeRestartContinuations, lane, delegateFilter)}
+              AND ${belowDelegatedRunCap(now)}
               AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
           `;
           const first = sql`ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
@@ -863,6 +921,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             SELECT candidate.available_at AS available_at
             FROM orchestration_v2_effect_outbox AS candidate
             WHERE ${claimableCandidatePredicate(undefined, false, lane, delegateFilter)}
+              AND ${belowDelegatedRunCap(yield* DateTime.now)}
             ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id
             LIMIT 1
           `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
