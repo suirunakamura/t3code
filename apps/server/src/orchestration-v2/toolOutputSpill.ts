@@ -186,12 +186,34 @@ async function storeBlob(
   }
 }
 
+/**
+ * Reference counts of blobs a write has prepared but not committed yet, by digest. Orphan removal
+ * skips them however long the commit takes; the age cutoff stays as a second guard.
+ */
+const pinnedBlobs = new Map<string, number>();
+
+/** Takes one reference on each digest. Pair every call with `unpinPrepared`. */
+export function pinPrepared(digests: Iterable<string>): void {
+  for (const sha256 of digests) pinnedBlobs.set(sha256, (pinnedBlobs.get(sha256) ?? 0) + 1);
+}
+
+/** Drops the references a write holds and empties the set, so releasing twice does nothing. */
+export function unpinPrepared(held: Set<string>): void {
+  for (const sha256 of held) {
+    const count = (pinnedBlobs.get(sha256) ?? 0) - 1;
+    if (count > 0) pinnedBlobs.set(sha256, count);
+    else pinnedBlobs.delete(sha256);
+  }
+  held.clear();
+}
+
 /** Removes one blob still older than the cutoff. Never rejects. */
 async function removeStaleBlob(target: string, cutoffMs: number): Promise<boolean> {
-  if (inFlightWrites.has(target)) return false;
+  const sha256 = NodePath.basename(target);
+  if (inFlightWrites.has(target) || pinnedBlobs.has(sha256)) return false;
   const removal = (async () => {
     const stats = await NodeFS.promises.lstat(target);
-    if (!stats.isFile() || stats.mtimeMs > cutoffMs) return false;
+    if (!stats.isFile() || stats.mtimeMs > cutoffMs || pinnedBlobs.has(sha256)) return false;
     await NodeFS.promises.unlink(target);
     return true;
   })().catch(() => false);
@@ -293,10 +315,19 @@ export const makeToolOutputSpill = Effect.gen(function* () {
     return { command: item, directory, threshold, bytes, sha256, path };
   };
 
-  const prepareInto = (prepared: Set<string>, item: OrchestrationV2TurnItem): Effect.Effect<void> =>
+  const prepareInto = (
+    prepared: Set<string>,
+    item: OrchestrationV2TurnItem,
+    held: Set<string> | undefined,
+  ): Effect.Effect<void> =>
     Effect.suspend(() => {
       const blob = spillable(item);
       if (blob === undefined) return Effect.void;
+      // Pinned before the write starts, in the same tick the caller learns of the reference.
+      if (held !== undefined && !held.has(blob.sha256)) {
+        held.add(blob.sha256);
+        pinPrepared([blob.sha256]);
+      }
       return Effect.flatMap(Clock.currentTimeMillis, (nowMs) =>
         Effect.promise(async () => {
           if (await writeBlob(blob.directory, blob.sha256, blob.bytes, nowMs)) {
@@ -306,15 +337,22 @@ export const makeToolOutputSpill = Effect.gen(function* () {
       );
     });
 
-  /** Writes or verifies the item's blob. Run this before the transaction that stores the item. */
-  const prepareItem = (item: OrchestrationV2TurnItem): Effect.Effect<ReadonlySet<string>> =>
+  /**
+   * Writes or verifies the item's blob. Run this before the transaction that stores the item. A
+   * caller passing `held` must give it to `unpinPrepared` once the write has committed or failed.
+   */
+  const prepareItem = (
+    item: OrchestrationV2TurnItem,
+    held?: Set<string>,
+  ): Effect.Effect<ReadonlySet<string>> =>
     Effect.suspend(() => {
       const prepared = new Set<string>();
-      return Effect.as(prepareInto(prepared, item), prepared);
+      return Effect.as(prepareInto(prepared, item, held), prepared);
     });
 
   const prepareEvents = (
     events: ReadonlyArray<OrchestrationV2DomainEvent>,
+    held?: Set<string>,
   ): Effect.Effect<ReadonlySet<string>> =>
     Effect.suspend(() => {
       const prepared = new Set<string>();
@@ -322,7 +360,9 @@ export const makeToolOutputSpill = Effect.gen(function* () {
         Effect.forEach(
           events,
           (event) =>
-            event.type === "turn-item.updated" ? prepareInto(prepared, event.payload) : Effect.void,
+            event.type === "turn-item.updated"
+              ? prepareInto(prepared, event.payload, held)
+              : Effect.void,
           { discard: true },
         ),
         prepared,

@@ -75,7 +75,7 @@ import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeTurnAdmissionController } from "./TurnAdmissionController.ts";
 import { userFacingDatabaseErrorMessage } from "./UserFacingErrors.ts";
-import { makeToolOutputSpill, PreparedToolOutput } from "./toolOutputSpill.ts";
+import { makeToolOutputSpill, PreparedToolOutput, unpinPrepared } from "./toolOutputSpill.ts";
 
 export interface ProviderEventRoutingState {
   readonly ownedThreadIds: ReadonlySet<ThreadId>;
@@ -2316,7 +2316,16 @@ export const layer: Layer.Layer<
           yield* scheduleIdleFlush;
         });
         // Blobs prepared for a queued event; an entry is released with its event.
-        const preparedOutput = new WeakMap<object, ReadonlySet<string>>();
+        const preparedOutput = new WeakMap<
+          object,
+          { readonly paths: ReadonlySet<string>; readonly held: Set<string> }
+        >();
+        // Pins of events not handled yet; released with the event, or when consumption ends.
+        const heldOutput = new Set<Set<string>>();
+        const releaseOutput = (held: Set<string>) => {
+          unpinPrepared(held);
+          heldOutput.delete(held);
+        };
         const consumeEvents = eventSink
           .consumeProviderEvents(
             // Image reads and output blob writes happen here, before an event can join the
@@ -2325,8 +2334,13 @@ export const layer: Layer.Layer<
               Stream.mapEffect(withMessageMediaSizes),
               Stream.tap((event) =>
                 event.type === "turn_item.updated"
-                  ? Effect.map(toolOutput.prepareItem(event.turnItem), (prepared) => {
-                      preparedOutput.set(event, prepared);
+                  ? Effect.suspend(() => {
+                      const held = new Set<string>();
+                      heldOutput.add(held);
+                      return Effect.map(toolOutput.prepareItem(event.turnItem, held), (paths) => {
+                        if (held.size === 0) heldOutput.delete(held);
+                        preparedOutput.set(event, { paths, held });
+                      });
                     })
                   : Effect.void,
               ),
@@ -2340,7 +2354,14 @@ export const layer: Layer.Layer<
                   }).pipe(
                     Effect.provideService(
                       PreparedToolOutput,
-                      preparedOutput.get(event) ?? new Set<string>(),
+                      preparedOutput.get(event)?.paths ?? new Set<string>(),
+                    ),
+                    // A write inside the shared commit holds its own pin until that commits.
+                    Effect.ensuring(
+                      Effect.sync(() => {
+                        const held = preparedOutput.get(event)?.held;
+                        if (held !== undefined) releaseOutput(held);
+                      }),
                     ),
                   ),
             Effect.gen(function* () {
@@ -2396,6 +2417,8 @@ export const layer: Layer.Layer<
           )
           .pipe(
             Effect.ensuring(closeIdleFlush),
+            // Snapshots that were superseded, cancelled or left queued never reach the handler.
+            Effect.ensuring(Effect.sync(() => heldOutput.forEach(releaseOutput))),
             Effect.mapError((cause) => new RunExecutionIngestError({ runId: input.run.id, cause })),
             Effect.flatMap(() =>
               Effect.gen(function* () {

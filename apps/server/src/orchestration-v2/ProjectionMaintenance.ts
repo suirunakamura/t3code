@@ -1,5 +1,10 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Optional archive discovery; a FileSystem service would widen this layer's requirements.
+import * as NodeFS from "node:fs";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Same discovery, path joining only.
+import * as NodePath from "node:path";
 import type { ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -16,6 +21,7 @@ import {
   EVENT_LOG_PRUNE_MARK,
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
+import { ARCHIVE_PATH_ENV } from "./ProjectionArchiveFallback.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { removeOrphanBlobs } from "./toolOutputSpill.ts";
 
@@ -172,15 +178,46 @@ type MetadataRow = {
   readonly updated_at: string;
 };
 
+const TURN_ITEMS_TABLE = "orchestration_v2_projection_turn_items";
+const EVENTS_TABLE = "orchestration_events";
+const ARCHIVE_DATABASE_NAME = /archive.*\.sqlite$/i;
+
+/**
+ * The configured archive and the `archive*.sqlite` files in the state directory and its backups.
+ * A missing path is no archive; any other error rejects, so nothing is judged unreferenced.
+ */
+async function listArchiveDatabases(stateDir: string): Promise<ReadonlyArray<string>> {
+  const unlessMissing = (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  };
+  const paths = new Set<string>();
+  const configured = process.env[ARCHIVE_PATH_ENV]?.trim();
+  if (configured) {
+    const stats = await NodeFS.promises.stat(configured).catch(unlessMissing);
+    if (stats !== undefined) paths.add(NodePath.resolve(configured));
+  }
+  for (const directory of [stateDir, NodePath.join(stateDir, "backups")]) {
+    const entries = await NodeFS.promises
+      .readdir(directory, { withFileTypes: true })
+      .catch(unlessMissing);
+    for (const entry of entries ?? []) {
+      if (!entry.isDirectory() && ARCHIVE_DATABASE_NAME.test(entry.name)) {
+        paths.add(NodePath.resolve(directory, entry.name));
+      }
+    }
+  }
+  return [...paths];
+}
+
 export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlClient> = Layer.effect(
   ProjectionMaintenanceV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const toolOutputRetention = readToolOutputRetention();
     // Absent in offline maintenance, which therefore leaves blob files alone.
-    const toolOutputBlobsDir = Option.getOrUndefined(
-      yield* Effect.serviceOption(ServerConfig),
-    )?.toolOutputBlobsDir;
+    const config = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig));
+    const toolOutputBlobsDir = config?.toolOutputBlobsDir;
 
     const writeMetadata = (name: string, sequence: number, at: DateTime.Utc) => sql`
       INSERT INTO orchestration_v2_projection_metadata (
@@ -1179,6 +1216,51 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       return referenced;
     });
 
+    // Which of these blobs an archive database still points at. Archives made before pin markers
+    // have only their rows to say so. Any archive that cannot be read fails the whole cleanup.
+    const readArchivedReferences = Effect.fnUntraced(function* (
+      candidates: ReadonlySet<string>,
+      stateDir: string,
+      betweenPages: Effect.Effect<void>,
+    ) {
+      const referenced = new Set<string>();
+      for (const path of yield* Effect.promise(() => listArchiveDatabases(stateDir))) {
+        yield* Effect.gen(function* () {
+          const context = yield* Layer.build(
+            // Off the event loop on the writer worker: archives are not WAL, which readers require.
+            NodeSqliteClient.layer({ filename: path, readonly: true, writerWorker: true }),
+          );
+          const archive = Context.get(context, SqlClient.SqlClient);
+          const tables = yield* archive<{ readonly name: string }>`
+            SELECT name FROM sqlite_master
+            WHERE type = 'table' AND name IN (${TURN_ITEMS_TABLE}, ${EVENTS_TABLE})
+          `;
+          // Archive tables are copies without keys, so both page by rowid.
+          for (const { name } of tables) {
+            const bounds = yield* archive<{ readonly row_id: number }>`
+              SELECT COALESCE(MAX(rowid), 0) AS row_id FROM ${archive(name)}
+            `;
+            const maxRowid = bounds[0]?.row_id ?? 0;
+            for (let cursor = 0; cursor < maxRowid; cursor += REFERENCE_SCAN_WINDOW) {
+              const rows = yield* archive<{ readonly sha256: unknown }>`
+                SELECT json_extract(payload_json, '$.outputRef.sha256') AS sha256
+                FROM ${archive(name)}
+                WHERE rowid > ${cursor}
+                  AND rowid <= ${cursor + REFERENCE_SCAN_WINDOW}
+                  AND instr(payload_json, '"outputRef"') > 0
+                  AND json_valid(payload_json)
+              `;
+              for (const { sha256 } of rows) {
+                if (typeof sha256 === "string" && candidates.has(sha256)) referenced.add(sha256);
+              }
+              yield* betweenPages;
+            }
+          }
+        }).pipe(Effect.scoped);
+      }
+      return referenced;
+    });
+
     // A pass prunes through the mark the previous pass left once that mark is a day old, so
     // at least RETAINED_EVENT_HISTORY of events always remains. Receipts stay for idempotency.
     const pruneEventStore = Effect.fn("ProjectionMaintenance.pruneEventStore")(
@@ -1283,11 +1365,20 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
 
         // After truncation, which is what drops most references. A failure waits for the next pass.
         if (toolOutputBlobsDir !== undefined) {
+          const pause = offline ? Effect.void : betweenPages;
           yield* removeOrphanBlobs(toolOutputBlobsDir, (candidates) =>
-            readReferencedBlobs(candidates, offline ? Effect.void : betweenPages),
+            Effect.gen(function* () {
+              const live = yield* readReferencedBlobs(candidates, pause);
+              if (config === undefined) return live;
+              const archived = yield* readArchivedReferences(candidates, config.stateDir, pause);
+              return new Set([...live, ...archived]);
+            }),
           ).pipe(
-            Effect.catch((cause) =>
-              Effect.logWarning("Orphan tool output cleanup failed", { cause }),
+            // Opening a damaged archive can die rather than fail; either way nothing is removed.
+            Effect.catchCause((cause) =>
+              Cause.hasInterrupts(cause)
+                ? Effect.failCause(cause as Cause.Cause<never>)
+                : Effect.logWarning("Orphan tool output cleanup failed", { cause }),
             ),
           );
         }

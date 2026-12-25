@@ -42,7 +42,12 @@ import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
-import { makeToolOutputSpill, PreparedToolOutput } from "./toolOutputSpill.ts";
+import {
+  makeToolOutputSpill,
+  pinPrepared,
+  PreparedToolOutput,
+  unpinPrepared,
+} from "./toolOutputSpill.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -80,6 +85,8 @@ export type EventSinkV2Error = typeof EventSinkV2Error.Type;
 
 interface ProviderBatchPublication {
   readonly publish: Array<Effect.Effect<void>>;
+  /** Blob references the batch's writes keep until the shared commit ends. */
+  readonly pinned: Array<Set<string>>;
   readonly projection: ProjectionStore.ProviderBatchProjection;
   eventCount: number;
   // Cumulative per-phase wall time (ms), exposed as span attributes for diagnosis only.
@@ -559,15 +566,28 @@ const layerBase: Layer.Layer<
     });
 
     const toolOutput = yield* makeToolOutputSpill;
-    // Tool output blobs are written here, before a write opens its transaction. A write that
-    // joins an open one does no file I/O: it keeps what its caller provided, and an unprepared
-    // output stays in SQLite. The result hands the prepared blobs to this write's stores only.
+    // Blobs are written here, before a write opens its transaction. A write joining an open one does
+    // no file I/O: it keeps what its caller provided, and an unprepared output stays in SQLite. The
+    // result hands the prepared blobs to this write's stores only. They stay pinned until the
+    // caller's scope closes or, inside a provider batch, until the shared transaction ends.
     const prepareToolOutput = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
       Effect.gen(function* () {
         const existing = yield* Effect.serviceOption(sql.transactionService);
-        const prepared = Option.isSome(existing)
-          ? yield* PreparedToolOutput
-          : yield* toolOutput.prepareEvents(events);
+        const batch = yield* CurrentProviderBatch;
+        const held = yield* Effect.acquireRelease(
+          Effect.sync(() => new Set<string>()),
+          (held) =>
+            Effect.sync(() => {
+              if (batch === undefined) unpinPrepared(held);
+              else batch.pinned.push(held);
+            }),
+        );
+        let prepared: ReadonlySet<string>;
+        if (Option.isSome(existing)) {
+          prepared = yield* PreparedToolOutput;
+          for (const path of prepared) held.add(path.slice(-64));
+          pinPrepared(held);
+        } else prepared = yield* toolOutput.prepareEvents(events, held);
         return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
           Effect.provideService(effect, PreparedToolOutput, prepared);
       });
@@ -891,7 +911,7 @@ const layerBase: Layer.Layer<
           }),
       );
       return committed;
-    });
+    }, Effect.scoped);
 
     const cancelUnsettledEffects = (threadId: ThreadId, cancellation?: EffectCancellation) =>
       cancellation === undefined
@@ -988,6 +1008,7 @@ const layerBase: Layer.Layer<
             }),
         );
       },
+      Effect.scoped,
     );
 
     const writeIfProviderThreadOwnerEffect = Effect.fn(
@@ -1049,7 +1070,7 @@ const layerBase: Layer.Layer<
             ? publishStoredEvents(result.storedEvents, result.outcomes)
             : Effect.void,
       );
-    });
+    }, Effect.scoped);
 
     // Appends the events only if the stored payload still matches, in one transaction.
     const writeIfStoredPayloadMatches = <E>(
@@ -1081,6 +1102,7 @@ const layerBase: Layer.Layer<
                 : Effect.void,
           ),
         ),
+        Effect.scoped,
       );
 
     const writeIfProviderThreadUnchangedEffect = Effect.fn(
@@ -1276,7 +1298,7 @@ const layerBase: Layer.Layer<
         committed: result.committed,
         cancelledEffectCount: result.cancelledEffectIds.length,
       };
-    });
+    }, Effect.scoped);
 
     const commitRejectedCommandEffect = Effect.fn(
       "orchestrationV2.EventSink.commitRejectedCommand",
@@ -1512,6 +1534,7 @@ const layerBase: Layer.Layer<
       if ((yield* CurrentProviderBatch) !== undefined) return yield* effect;
       const batch: ProviderBatchPublication = {
         publish: [],
+        pinned: [],
         eventCount: 0,
         projection: {
           nodeReads: new Map(),
@@ -1562,6 +1585,8 @@ const layerBase: Layer.Layer<
             ? new EventSinkWriteError({ eventCount: batch.eventCount, cause })
             : cause,
         ),
+        // Committed or rolled back, the rows are settled: orphan removal may judge the blobs.
+        Effect.ensuring(Effect.sync(() => batch.pinned.forEach(unpinPrepared))),
       );
       yield* Effect.annotateCurrentSpan({
         "orchestration_v2.event_count": batch.eventCount,
