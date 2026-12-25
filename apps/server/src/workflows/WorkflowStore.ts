@@ -275,6 +275,8 @@ export class WorkflowStore extends Context.Service<
       readonly idempotencyKey: string;
       readonly input: Schema.Json;
       readonly parent?: RunParent | undefined;
+      /** Who the run belongs to. A run with a parent and none given takes its parent's. */
+      readonly owner?: string | null | undefined;
     }) => Effect.Effect<void>;
     readonly runReady: (runId: string) => Effect.Effect<void>;
     readonly runBodyStarted: (runId: string) => Effect.Effect<void>;
@@ -956,11 +958,15 @@ export const make = Effect.gen(function* () {
       const inserted = yield* sql`
           INSERT INTO workflow_runs (
             run_id, workflow, version, engine_tag, idempotency_key, title, status, input_json,
-            parent_run_id, parent_wait, submitted_at, started_at, updated_at
+            parent_run_id, parent_wait, owner, submitted_at, started_at, updated_at
           ) VALUES (
             ${run.runId}, ${run.workflow}, ${run.version}, ${run.engineTag},
             ${run.idempotencyKey}, ${`${run.workflow} ${run.idempotencyKey}`}, 'running',
             ${jsonText(run.input)}, ${run.parent?.runId ?? null}, ${run.parent?.wait ?? null},
+            COALESCE(
+              ${run.owner ?? null},
+              (SELECT owner FROM workflow_runs WHERE run_id = ${run.parent?.runId ?? null})
+            ),
             ${at}, ${at}, ${at}
           )
           ON CONFLICT DO NOTHING

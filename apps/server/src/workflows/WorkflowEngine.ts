@@ -441,6 +441,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         idempotencyKey: options.idempotencyKey,
         input: payload.input,
         parent: options.parent,
+        owner: options.owner,
       });
       // The key is unique, so the row holding it is the run, even one another version started.
       const holder = yield* store.runByKey(name, options.idempotencyKey);
@@ -515,7 +516,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             const started = yield* start(
               definition.name,
               { scheduledAt },
-              { idempotencyKey: `trigger:${id}:${scheduledAt}` },
+              { idempotencyKey: `trigger:${id}:${scheduledAt}`, owner: `trigger:${id}` },
             ).pipe(
               Effect.as(true),
               Effect.catch((error) =>
@@ -660,7 +661,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                   if (trigger.admit && !trigger.admit(entry)) {
                     break;
                   }
-                  yield* start(definition.name, entry, { idempotencyKey: key }).pipe(
+                  yield* start(definition.name, entry, {
+                    idempotencyKey: key,
+                    owner: `trigger:${id}`,
+                  }).pipe(
                     // What started the run is the first thing it touched.
                     Effect.flatMap(({ runId }) =>
                       noteFor(
@@ -796,7 +800,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         }
         hookStarts.set(hook.hookId, [...recent, now]);
       }
-      return Option.some(yield* start(hook.workflow, delivery.request, { idempotencyKey }));
+      return Option.some(
+        yield* start(hook.workflow, delivery.request, {
+          idempotencyKey,
+          owner: `trigger:${hook.hookId}`,
+        }),
+      );
     },
   );
 
