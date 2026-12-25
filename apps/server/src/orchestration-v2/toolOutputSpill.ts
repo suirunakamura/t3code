@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import { commandIndicatesFailure, toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as Config from "effect/Config";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -92,13 +93,46 @@ async function readIntactBlob(
   }
 }
 
+async function syncDirectory(directory: string): Promise<void> {
+  const folder = await NodeFS.promises.open(directory, "r");
+  try {
+    await folder.sync();
+  } finally {
+    await folder.close();
+  }
+}
+
+/** Writes not yet settled, by target path, so no caller sees a rename before its directory sync. */
+const inFlightWrites = new Map<string, Promise<boolean>>();
+
 /**
  * Durable before it resolves true: the row that drops the full text is written afterwards. Never
  * rejects. Call it before the writing transaction opens, never inside it.
  */
-async function writeBlob(directory: string, sha256: string, bytes: Buffer): Promise<boolean> {
+function writeBlob(directory: string, sha256: string, bytes: Buffer): Promise<boolean> {
   const target = NodePath.join(directory, sha256);
-  if ((await readIntactBlob(target, sha256, bytes.length, 0)) !== undefined) return true;
+  const pending = inFlightWrites.get(target);
+  if (pending !== undefined) return pending;
+  const write = storeBlob(directory, target, sha256, bytes).finally(() => {
+    inFlightWrites.delete(target);
+  });
+  inFlightWrites.set(target, write);
+  return write;
+}
+
+async function storeBlob(
+  directory: string,
+  target: string,
+  sha256: string,
+  bytes: Buffer,
+): Promise<boolean> {
+  if ((await readIntactBlob(target, sha256, bytes.length, 0)) !== undefined) {
+    // The file may come from a rename that was never synced, such as one cut short by a restart.
+    return syncDirectory(directory).then(
+      () => true,
+      () => false,
+    );
+  }
   const temporary = `${target}.${NodeCrypto.randomUUID()}.tmp`;
   try {
     await NodeFS.promises.mkdir(directory, { recursive: true, mode: 0o700 });
@@ -110,12 +144,7 @@ async function writeBlob(directory: string, sha256: string, bytes: Buffer): Prom
       await file.close();
     }
     await NodeFS.promises.rename(temporary, target);
-    const folder = await NodeFS.promises.open(directory, "r");
-    try {
-      await folder.sync();
-    } finally {
-      await folder.close();
-    }
+    await syncDirectory(directory);
     return true;
   } catch {
     // A leftover temporary file is never read.
@@ -125,10 +154,13 @@ async function writeBlob(directory: string, sha256: string, bytes: Buffer): Prom
 }
 
 /**
- * Blobs this process has found durable, by path. Shared by every instance: one service prepares a
- * blob before the transaction, the stores then look it up here without touching the file system.
+ * Paths of the blobs found durable for the write that provides it. Preparing returns the set and the
+ * writer provides it to its stores, so it is collected with that write and nothing accumulates.
  */
-const durableBlobs = new Set<string>();
+export const PreparedToolOutput = Context.Reference<ReadonlySet<string>>(
+  "t3/orchestration-v2/toolOutputSpill/PreparedToolOutput",
+  { defaultValue: () => new Set<string>() },
+);
 
 export const makeToolOutputSpill = Effect.gen(function* () {
   const config = yield* Effect.serviceOption(ServerConfig);
@@ -158,31 +190,44 @@ export const makeToolOutputSpill = Effect.gen(function* () {
     return { command: item, directory, threshold, bytes, sha256, path };
   };
 
-  /** Writes or verifies the item's blob. Run this before the transaction that stores the item. */
-  const prepareItem = (item: OrchestrationV2TurnItem): Effect.Effect<void> =>
+  const prepareInto = (prepared: Set<string>, item: OrchestrationV2TurnItem): Effect.Effect<void> =>
     Effect.suspend(() => {
       const blob = spillable(item);
       if (blob === undefined) return Effect.void;
       return Effect.promise(async () => {
-        if (await writeBlob(blob.directory, blob.sha256, blob.bytes)) durableBlobs.add(blob.path);
-        else durableBlobs.delete(blob.path);
+        if (await writeBlob(blob.directory, blob.sha256, blob.bytes)) prepared.add(blob.path);
       });
     });
 
-  const prepareEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>): Effect.Effect<void> =>
-    Effect.forEach(
-      events,
-      (event) => (event.type === "turn-item.updated" ? prepareItem(event.payload) : Effect.void),
-      { discard: true },
-    );
+  /** Writes or verifies the item's blob. Run this before the transaction that stores the item. */
+  const prepareItem = (item: OrchestrationV2TurnItem): Effect.Effect<ReadonlySet<string>> =>
+    Effect.suspend(() => {
+      const prepared = new Set<string>();
+      return Effect.as(prepareInto(prepared, item), prepared);
+    });
 
-  /**
-   * The stored form of an item, with no file I/O. An item whose blob was not prepared keeps its
-   * full output.
-   */
-  const spillItem = (item: OrchestrationV2TurnItem): OrchestrationV2TurnItem => {
+  const prepareEvents = (
+    events: ReadonlyArray<OrchestrationV2DomainEvent>,
+  ): Effect.Effect<ReadonlySet<string>> =>
+    Effect.suspend(() => {
+      const prepared = new Set<string>();
+      return Effect.as(
+        Effect.forEach(
+          events,
+          (event) =>
+            event.type === "turn-item.updated" ? prepareInto(prepared, event.payload) : Effect.void,
+          { discard: true },
+        ),
+        prepared,
+      );
+    });
+
+  const storedForm = (
+    item: OrchestrationV2TurnItem,
+    prepared: ReadonlySet<string>,
+  ): OrchestrationV2TurnItem => {
     const blob = spillable(item);
-    if (blob === undefined || !durableBlobs.has(blob.path)) return item;
+    if (blob === undefined || !prepared.has(blob.path)) return item;
     const command = blob.command;
     return {
       ...command,
@@ -195,10 +240,20 @@ export const makeToolOutputSpill = Effect.gen(function* () {
     };
   };
 
-  const spillEvent = (event: OrchestrationV2DomainEvent): OrchestrationV2DomainEvent => {
-    if (event.type !== "turn-item.updated") return event;
-    const payload = spillItem(event.payload);
-    return payload === event.payload ? event : { ...event, payload };
+  /**
+   * The stored form of an item, with no file I/O. An item whose blob is not in PreparedToolOutput
+   * keeps its full output.
+   */
+  const spillItem = (item: OrchestrationV2TurnItem): Effect.Effect<OrchestrationV2TurnItem> =>
+    Effect.map(PreparedToolOutput, (prepared) => storedForm(item, prepared));
+
+  const spillEvent = (
+    event: OrchestrationV2DomainEvent,
+  ): Effect.Effect<OrchestrationV2DomainEvent> => {
+    if (event.type !== "turn-item.updated") return Effect.succeed(event);
+    return Effect.map(spillItem(event.payload), (payload) =>
+      payload === event.payload ? event : { ...event, payload },
+    );
   };
 
   /** The intact bytes behind a reference, unless it cannot name a file. */

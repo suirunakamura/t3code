@@ -3822,7 +3822,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
             }
             case "turn-item.updated": {
               const payloadJson =
-                encoded ?? (yield* encodeTurnItemPayload(toolOutput.spillItem(event.payload)));
+                encoded ?? (yield* encodeTurnItemPayload(yield* toolOutput.spillItem(event.payload)));
               const updatedAt = yield* encodePayloadTimestamp(event.payload.updatedAt);
               const payload = encoded === undefined ? payloadJson : insertedPayload;
               const insert = sql`

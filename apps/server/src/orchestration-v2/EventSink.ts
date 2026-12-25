@@ -42,7 +42,7 @@ import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
-import { makeToolOutputSpill } from "./toolOutputSpill.ts";
+import { makeToolOutputSpill, PreparedToolOutput } from "./toolOutputSpill.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -560,11 +560,17 @@ const layerBase: Layer.Layer<
 
     const toolOutput = yield* makeToolOutputSpill;
     // Tool output blobs are written here, before a write opens its transaction. A write that
-    // joins an open one does no file I/O, and an unprepared output stays in SQLite.
+    // joins an open one does no file I/O: it keeps what its caller provided, and an unprepared
+    // output stays in SQLite. The result hands the prepared blobs to this write's stores only.
     const prepareToolOutput = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
-      Effect.flatMap(Effect.serviceOption(sql.transactionService), (existing) =>
-        Option.isSome(existing) ? Effect.void : toolOutput.prepareEvents(events),
-      );
+      Effect.gen(function* () {
+        const existing = yield* Effect.serviceOption(sql.transactionService);
+        const prepared = Option.isSome(existing)
+          ? yield* PreparedToolOutput
+          : yield* toolOutput.prepareEvents(events);
+        return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          Effect.provideService(effect, PreparedToolOutput, prepared);
+      });
 
     const normalizeEvents = (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
@@ -736,7 +742,7 @@ const layerBase: Layer.Layer<
         "orchestration_v2.thread_id": input.events[0]?.threadId ?? null,
       });
 
-      yield* prepareToolOutput(input.events);
+      const withPrepared = yield* prepareToolOutput(input.events);
       const batch = yield* CurrentProviderBatch;
       if (batch !== undefined) batch.eventCount += input.events.length;
       const event = input.events[0];
@@ -772,11 +778,11 @@ const layerBase: Layer.Layer<
           event.type === "plan.updated" ||
           (event.type === "provider-turn.updated" && event.payload.tokenUsage !== undefined)
         ) {
-          const insert = yield* prepareInsert(event, position?.ordinal, input.skipUnchangedNode);
-          const projections = yield* projectionStore.prepareProgress(
-            event,
-            insert.payloadJson,
-            position?.ordinal,
+          const insert = yield* withPrepared(
+            prepareInsert(event, position?.ordinal, input.skipUnchangedNode),
+          );
+          const projections = yield* withPrepared(
+            projectionStore.prepareProgress(event, insert.payloadJson, position?.ordinal),
           );
           return yield* coordinator.barrier(
             writeProgress({
@@ -871,6 +877,7 @@ const layerBase: Layer.Layer<
           process.env.T3_TRACE_EVENT_SINK === "1"
             ? (effect) => effect
             : Effect.withTracerEnabled(false),
+          withPrepared,
         ),
         ({ committed, outcomes }) =>
           Effect.gen(function* () {
@@ -900,7 +907,7 @@ const layerBase: Layer.Layer<
           "orchestration_v2.thread_id": input.threadId,
         });
 
-        yield* prepareToolOutput(input.events);
+        const withPrepared = yield* prepareToolOutput(input.events);
         return yield* commitThenPublish(
           [input.threadId, ...projectedThreadIds(input.events)],
           Effect.gen(function* () {
@@ -964,7 +971,7 @@ const layerBase: Layer.Layer<
             );
             yield* effectOutbox.enqueue(input.effects ?? []);
             return { committed: true as const, storedEvents, outcomes, cancelledEffectIds };
-          }),
+          }).pipe(withPrepared),
           (result) =>
             Effect.gen(function* () {
               if (!result.committed) return;
@@ -995,7 +1002,7 @@ const layerBase: Layer.Layer<
         "orchestration_v2.expected_last_run_ordinal": input.expectedLastRunOrdinal,
       });
 
-      yield* prepareToolOutput(input.events);
+      const withPrepared = yield* prepareToolOutput(input.events);
       return yield* commitThenPublish(
         projectedThreadIds(input.events),
         Effect.gen(function* () {
@@ -1036,7 +1043,7 @@ const layerBase: Layer.Layer<
           });
           const outcomes = yield* applyStoredEvents(storedEvents);
           return { committed: true as const, storedEvents, outcomes };
-        }),
+        }).pipe(withPrepared),
         (result) =>
           result.committed
             ? publishStoredEvents(result.storedEvents, result.outcomes)
@@ -1051,7 +1058,7 @@ const layerBase: Layer.Layer<
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
     ) =>
       prepareToolOutput(events).pipe(
-        Effect.andThen(
+        Effect.flatMap((withPrepared) =>
           commitThenPublish(
             projectedThreadIds(events),
             Effect.gen(function* () {
@@ -1067,7 +1074,7 @@ const layerBase: Layer.Layer<
               const storedEvents = yield* eventStore.append({ events: normalized });
               const outcomes = yield* applyStoredEvents(storedEvents);
               return { committed: true as const, storedEvents, outcomes };
-            }),
+            }).pipe(withPrepared),
             (result) =>
               result.committed
                 ? publishStoredEvents(result.storedEvents, result.outcomes)
@@ -1161,7 +1168,7 @@ const layerBase: Layer.Layer<
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
-      yield* prepareToolOutput(input.events);
+      const withPrepared = yield* prepareToolOutput(input.events);
       const result = yield* commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
@@ -1249,7 +1256,7 @@ const layerBase: Layer.Layer<
           };
           yield* commandReceipts.upsert(receipt);
           return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds };
-        }),
+        }).pipe(withPrepared),
         (result) =>
           Effect.gen(function* () {
             yield* effectOutbox.signalCancellations(result.cancelledEffectIds);

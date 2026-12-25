@@ -510,7 +510,7 @@ const makeEventStore = Effect.gen(function* () {
       prompts.add(promptKey);
     }
     // Only the stored row holds the preview; `event` keeps the full output for live readers.
-    const encoded = yield* encodeV2EventJson(toolOutput.spillEvent(event));
+    const encoded = yield* encodeV2EventJson(yield* toolOutput.spillEvent(event));
     const hint = promptKey === undefined ? undefined : promptHints.get(promptKey);
     const payloadJson = yield* encodeJson(encoded.payload);
     // Deduplicate repeated progress prompts via anchor rows; pruning keeps anchors that retained rows reference.
