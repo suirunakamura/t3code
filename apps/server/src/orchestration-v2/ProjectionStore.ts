@@ -15,6 +15,7 @@ import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
 import { makeThreadFind } from "./ThreadFind.ts";
+import { makeToolOutputSpill } from "./toolOutputSpill.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import type {
@@ -2828,6 +2829,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const digests = yield* Digest.Digest;
+    const toolOutput = yield* makeToolOutputSpill;
 
     // SQLite uses the partial conversation index of migration 082 only for this exact predicate.
     const CONVERSATION_INDEX_EXCLUDED_TYPES = sql.literal(
@@ -3819,7 +3821,8 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
               break;
             }
             case "turn-item.updated": {
-              const payloadJson = encoded ?? (yield* encodeTurnItemPayload(event.payload));
+              const payloadJson =
+                encoded ?? (yield* encodeTurnItemPayload(toolOutput.spillItem(event.payload)));
               const updatedAt = yield* encodePayloadTimestamp(event.payload.updatedAt);
               const payload = encoded === undefined ? payloadJson : insertedPayload;
               const insert = sql`
@@ -7493,7 +7496,10 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
             const key = keys[start]!;
             if (key.bytes === null && mode === "switch")
               options.skip(TurnItemId.make(key.turn_item_id));
-            else visit(yield* decodeTurnItemPayload(payloads.get(key.rowid)!));
+            else
+              visit(
+                toolOutput.restoreItem(yield* decodeTurnItemPayload(payloads.get(key.rowid)!)),
+              );
           }
         }
       },
@@ -8961,14 +8967,22 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
             ))
         )
         SELECT CASE
-          WHEN (SELECT COALESCE(SUM(octet_length(payload_json)), 0) FROM tool_rows) <= ${limit}
+          WHEN (
+            SELECT COALESCE(SUM(octet_length(payload_json) + CASE WHEN json_valid(payload_json)
+              THEN COALESCE(json_extract(payload_json, '$.outputRef.byteLength'), 0) ELSE 0 END), 0)
+            FROM tool_rows
+          ) <= ${limit}
             THEN 0
           ELSE (
             -- json_valid is false past SQLite's nesting limit, where json_tree would fail.
-            SELECT COALESCE(SUM(CASE WHEN json_valid(payload_json) THEN (
-              SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
-              FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
-              WHERE leaf.type = 'text'
+            -- A spilled output counts by its file's size, not by the stored preview.
+            SELECT COALESCE(SUM(CASE WHEN json_valid(payload_json) THEN COALESCE(
+              json_extract(payload_json, '$.outputRef.byteLength'),
+              (
+                SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
+                FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
+                WHERE leaf.type = 'text'
+              )
             ) ELSE 0 END), 0)
             FROM tool_rows
           )
@@ -9077,6 +9091,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
             ),
           );
         }),
+        Effect.map((item) => (item === null ? item : toolOutput.restoreItem(item))),
         Effect.mapError(controlReadError(threadId)),
       );
 

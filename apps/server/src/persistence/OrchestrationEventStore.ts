@@ -29,6 +29,7 @@ import * as Stream from "effect/Stream";
 
 import { replayAndBufferProjectedLiveEvents } from "../orchestration-v2/LiveStreamBudget.ts";
 import { makeShellChangeLog, type ShellChanges } from "../orchestration-v2/ShellChangeLog.ts";
+import { makeToolOutputSpill } from "../orchestration-v2/toolOutputSpill.ts";
 
 import {
   toPersistenceDecodeError,
@@ -329,6 +330,7 @@ const makeEventStore = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const committedEvents = yield* PubSub.unbounded<ApplicationStoredEvent>();
   const shellChanges = makeShellChangeLog();
+  const toolOutput = yield* makeToolOutputSpill;
   const promptHints = new Map<string, number>();
   const hasPromptReference = sql`orchestration_events.event_type IN ('subagent.updated', 'turn-item.updated')
       AND json_type(orchestration_events.payload_json, '$.promptSequence') = 'integer'`;
@@ -507,7 +509,8 @@ const makeEventStore = Effect.gen(function* () {
       if (prompts.has(promptKey)) return undefined;
       prompts.add(promptKey);
     }
-    const encoded = yield* encodeV2EventJson(event);
+    // Only the stored row holds the preview; `event` keeps the full output for live readers.
+    const encoded = yield* encodeV2EventJson(toolOutput.spillEvent(event));
     const hint = promptKey === undefined ? undefined : promptHints.get(promptKey);
     const payloadJson = yield* encodeJson(encoded.payload);
     // Deduplicate repeated progress prompts via anchor rows; pruning keeps anchors that retained rows reference.

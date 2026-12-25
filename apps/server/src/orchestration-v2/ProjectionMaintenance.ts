@@ -901,7 +901,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         if (outputRowids.length > 0) {
           yield* sql`
             UPDATE orchestration_v2_projection_turn_items
-            SET payload_json = json_remove(payload_json, '$.output')
+            SET payload_json = json_remove(payload_json, '$.output', '$.outputRef')
             WHERE ${sql.in("rowid", outputRowids)}
           `;
           truncatedTurnItemCount += outputRowids.length;
@@ -970,7 +970,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         if (outputSequences.length > 0) {
           yield* sql`
             UPDATE orchestration_events
-            SET payload_json = json_remove(payload_json, '$.output')
+            SET payload_json = json_remove(payload_json, '$.output', '$.outputRef')
             WHERE ${sql.in("sequence", outputSequences)}
           `;
           truncatedEventCount += outputSequences.length;

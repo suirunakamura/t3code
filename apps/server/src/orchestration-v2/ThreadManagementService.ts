@@ -68,6 +68,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as CommandOutputHub from "./CommandOutputHub.ts";
+import { makeToolOutputSpill } from "./toolOutputSpill.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -695,6 +696,7 @@ const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const commandOutput = yield* CommandOutputHub.CommandOutputHub;
+  const toolOutput = yield* makeToolOutputSpill;
   const withLiveRows = (rows: ReadonlyArray<OrchestrationV2ProjectedTurnItem>) =>
     Effect.forEach(rows, (row) =>
       commandOutput
@@ -824,7 +826,10 @@ const make = Effect.gen(function* () {
         threadId: projection.thread.id,
         title: projection.thread.title,
         updatedAt: projection.updatedAt,
-        items: yield* withLiveRows(projection.visibleTurnItems),
+        items: (yield* withLiveRows(projection.visibleTurnItems)).map((row) => ({
+          ...row,
+          item: toolOutput.restoreItem(row.item),
+        })),
       };
       let sizeBytes = Buffer.byteLength(
         threadTranscriptHeader(yield* environment.getEnvironmentId, transcript),
