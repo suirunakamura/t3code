@@ -16,17 +16,15 @@ export default Effect.gen(function* () {
         r.run_id, r.workflow, r.status, r.detail, r.owner, r.held, r.updated_at,
         w.name AS wait_name, w.deadline AS wait_deadline, w.watch_json,
         w.key AS wait_key, w.opened_at,
-        COALESCE(
-          (
-            SELECT p.pool FROM workflow_pool_places p
-            WHERE p.run_id = r.run_id AND p.name = w.name AND p.state = 'queued'
-          ),
-          -- A resumed run asking for its place again opens no wait, and does not hold it yet.
-          CASE WHEN w.name IS NULL THEN (
-            SELECT p.pool FROM workflow_pool_places p
-            WHERE p.run_id = r.run_id AND p.state = 'returning' ORDER BY p.seq LIMIT 1
-          ) END
+        (
+          SELECT p.pool FROM workflow_pool_places p
+          WHERE p.run_id = r.run_id AND p.name = w.name AND p.state = 'queued'
         ) AS queued_pool,
+        -- A resumed run is not woken, by an open wait either, until it has its place back.
+        CASE WHEN r.status = 'waiting' THEN (
+          SELECT p.pool FROM workflow_pool_places p
+          WHERE p.run_id = r.run_id AND p.state = 'returning' ORDER BY p.seq LIMIT 1
+        ) END AS returning_pool,
         CASE WHEN r.status = 'waiting' AND w.name IS NULL THEN (
           SELECT MIN(s.detail) FROM workflow_steps s
           WHERE s.run_id = r.run_id AND s.kind = 'sleep' AND s.status = 'running'
@@ -45,6 +43,8 @@ export default Effect.gen(function* () {
       CASE
         WHEN status = 'paused' THEN
           json_object('kind', 'resume', 'held', json(CASE WHEN held = 1 THEN 'true' ELSE 'false' END))
+        WHEN returning_pool IS NOT NULL THEN
+          json_object('kind', 'pool_place', 'pool', returning_pool)
         WHEN queued_pool IS NOT NULL THEN
           json_object('kind', 'pool_place', 'pool', queued_pool)
         WHEN json_type(watch_json, '$.agent') IS NOT NULL THEN
@@ -65,9 +65,11 @@ export default Effect.gen(function* () {
           json_object('kind', 'signal', 'name', wait_name, 'channel', wait_key)
       END AS resume_condition,
       CASE
+        WHEN returning_pool IS NOT NULL THEN
+          json_object('kind', 'none', 'at', NULL, 'why', 'pool の空き待ち')
         WHEN wait_deadline IS NOT NULL THEN
           json_object('kind', 'wall', 'at', wait_deadline)
-        WHEN sleep_until IS NOT NULL AND queued_pool IS NULL THEN
+        WHEN sleep_until IS NOT NULL THEN
           json_object('kind', 'wall', 'at', sleep_until)
         WHEN status = 'waiting' AND json_extract(watch_json, '$.agent.timeoutMs') IS NOT NULL THEN
           json_object(
