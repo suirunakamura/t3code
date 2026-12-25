@@ -2278,6 +2278,13 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       input: Schema.String,
       description: Schema.optional(Schema.String),
       output: Schema.optional(Schema.String),
+      /** Set in storage when `output` is only the head of an output kept as a file. */
+      outputRef: Schema.optional(
+        Schema.Struct({
+          sha256: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+          byteLength: Schema.Int,
+        }),
+      ),
       /** Set on the wire when output was withheld; fetch it with getTurnItem. */
       outputOmitted: Schema.optional(Schema.Boolean),
       outputIndicatesFailure: Schema.optional(Schema.Boolean),

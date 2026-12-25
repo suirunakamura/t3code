@@ -27,6 +27,7 @@ import * as Stream from "effect/Stream";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { makeToolOutputSpill } from "./toolOutputSpill.ts";
 
 /** Output bypasses orchestration events; expanded rows receive tails, coalesced appends, then persisted output. */
 
@@ -117,6 +118,7 @@ export const make = Effect.gen(function* () {
   const observeRead = yield* HistoryReads.HistoryReads;
   const eventSink = yield* EventSink.EventSinkV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const toolOutput = yield* makeToolOutputSpill;
   const tails = new Map<string, TerminalOutputScreenState>();
   const finished = new Map<string, TerminalOutputScreenState>();
   const subscribers = new Map<string, Set<Subscriber>>();
@@ -200,21 +202,25 @@ export const make = Effect.gen(function* () {
         let lost: Cause.Cause<unknown> | undefined;
         let settled: Extract<OrchestrationV2TurnItem, { type: "command_execution" }> | undefined;
         let streamObserved = false;
-        const observe = (item: OrchestrationV2TurnItem | undefined, fromStream = false) =>
-          Effect.suspend(() => {
-            if (item === undefined || item.type !== "command_execution") return Effect.void;
-            if (!isOrchestrationV2WorkActive(item.status)) {
-              settled = item;
-              if (fromStream) streamObserved = true;
-            } else if (item.output !== undefined && item.output !== snapshotOutput) {
-              snapshotOutput = item.output;
-              if (fromStream) streamObserved = true;
-            } else {
-              return Effect.void;
-            }
-            subscriber.needsReplace = true;
-            return Queue.offer(wake, undefined);
-          });
+        const observe = Effect.fnUntraced(function* (
+          item: OrchestrationV2TurnItem | undefined,
+          fromStream = false,
+        ) {
+          if (item === undefined || item.type !== "command_execution") return;
+          if (!isOrchestrationV2WorkActive(item.status)) {
+            // A stream item replayed from the database may hold only the preview.
+            // `getTurnItem` has already restored the other one.
+            settled = fromStream ? yield* toolOutput.restoreItem(item) : item;
+            if (fromStream) streamObserved = true;
+          } else if (item.output !== undefined && item.output !== snapshotOutput) {
+            snapshotOutput = item.output;
+            if (fromStream) streamObserved = true;
+          } else {
+            return;
+          }
+          subscriber.needsReplace = true;
+          yield* Queue.offer(wake, undefined);
+        });
         const fromSequence = yield* eventSink.latestSequence({ threadId: target.threadId });
         yield* eventSink
           .stream({

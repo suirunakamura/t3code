@@ -945,7 +945,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         if (outputSequences.length > 0) {
           const updated = yield* sql`
             UPDATE orchestration_events
-            SET payload_json = json_remove(payload_json, '$.output')
+            SET payload_json = json_remove(payload_json, '$.output', '$.outputRef')
             WHERE ${sql.in("sequence", outputSequences)}
               AND ${options.matching}
             RETURNING sequence
@@ -994,12 +994,14 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       let truncatedTurnItemCount = 0;
       const large = options.large;
       const latestCutoffIso = large?.cutoffIso ?? cutoffIso;
+      // A spilled output is only a preview in the database, so it never expires early.
       const expiredOrLargeTurnItem = large
         ? sql`(
               updated_at < ${cutoffIso}
-              OR length(CAST(json_extract(payload_json, CASE
-                WHEN type IN ('command_execution', 'dynamic_tool') THEN '$.output' ELSE '$.results'
-              END) AS BLOB)) > ${large.thresholdBytes}
+              OR (json_type(payload_json, '$.outputRef') IS NULL
+                AND length(CAST(json_extract(payload_json, CASE
+                  WHEN type IN ('command_execution', 'dynamic_tool') THEN '$.output' ELSE '$.results'
+                END) AS BLOB)) > ${large.thresholdBytes})
             )`
         : sql`1 = 1`;
       const bounds = yield* sql<{ readonly row_id: number }>`
@@ -1053,7 +1055,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         if (outputRowids.length > 0) {
           const updated = yield* sql`
             UPDATE orchestration_v2_projection_turn_items
-            SET payload_json = json_remove(payload_json, '$.output')
+            SET payload_json = json_remove(payload_json, '$.output', '$.outputRef')
             WHERE ${sql.in("rowid", outputRowids)}
               AND type IN ('command_execution', 'dynamic_tool')
               AND ${stillExpired}
@@ -1101,7 +1103,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           cursorName: LARGE_OUTPUT_EVENTS_THROUGH,
           after: Math.max(options.largeEventsThrough, general.through),
           cutoffIso: large.cutoffIso,
-          matching: sql`length(CAST(json_extract(payload_json, CASE
+          matching: sql`json_type(payload_json, '$.outputRef') IS NULL
+            AND length(CAST(json_extract(payload_json, CASE
               WHEN json_extract(payload_json, '$.type') IN ('command_execution', 'dynamic_tool')
               THEN '$.output' ELSE '$.results'
             END) AS BLOB)) > ${large.thresholdBytes}

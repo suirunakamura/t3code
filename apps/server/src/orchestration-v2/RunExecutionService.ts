@@ -75,6 +75,7 @@ import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeTurnAdmissionController } from "./TurnAdmissionController.ts";
 import { userFacingDatabaseErrorMessage } from "./UserFacingErrors.ts";
+import { makeToolOutputSpill, PreparedToolOutput } from "./toolOutputSpill.ts";
 
 export interface ProviderEventRoutingState {
   readonly ownedThreadIds: ReadonlySet<ThreadId>;
@@ -806,6 +807,7 @@ export const layer: Layer.Layer<
     const checkpointService = yield* CheckpointService.CheckpointServiceV2;
     const viewers = yield* ThreadViewers;
     const eventSink = yield* EventSink.EventSinkV2;
+    const toolOutput = yield* makeToolOutputSpill;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -2313,11 +2315,21 @@ export const layer: Layer.Layer<
           yield* trackChildLifecycle(event, deliveredEvent !== null);
           yield* scheduleIdleFlush;
         });
+        // Blobs prepared for a queued event; an entry is released with its event.
+        const preparedOutput = new WeakMap<object, ReadonlySet<string>>();
         const consumeEvents = eventSink
           .consumeProviderEvents(
-            // Image reads happen here, before an event can join the shared provider commit.
+            // Image reads and output blob writes happen here, before an event can join the
+            // shared provider commit.
             eventSubscription.events.pipe(
               Stream.mapEffect(withMessageMediaSizes),
+              Stream.tap((event) =>
+                event.type === "turn_item.updated"
+                  ? Effect.map(toolOutput.prepareItem(event.turnItem), (prepared) => {
+                      preparedOutput.set(event, prepared);
+                    })
+                  : Effect.void,
+              ),
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
             ),
             (event) =>
@@ -2325,7 +2337,12 @@ export const layer: Layer.Layer<
                 ? flushIdleSnapshots(event.at)
                 : Effect.gen(function* () {
                     yield* ingestEvent(yield* routeEvent(event));
-                  }),
+                  }).pipe(
+                    Effect.provideService(
+                      PreparedToolOutput,
+                      preparedOutput.get(event) ?? new Set<string>(),
+                    ),
+                  ),
             Effect.gen(function* () {
               if (yield* agentTurnsSettled) yield* endPreviewActivity;
               return yield* shouldStopProviderEventIngestion;

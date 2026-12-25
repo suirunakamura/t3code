@@ -1,0 +1,316 @@
+// Opt-in: T3_SQLITE_OUTPUT_SPILL_THRESHOLD_BYTES moves large output of ended commands out of
+// SQLite into <stateDir>/blobs/tool-output/<sha256>. Unset or invalid, writes are unchanged.
+// Restoring works without the variable, so turning it off again loses nothing.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
+import {
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
+import { commandIndicatesFailure, toolOutputImages } from "@t3tools/shared/toolOutput";
+import * as Config from "effect/Config";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+
+import { ServerConfig } from "../config.ts";
+
+export const SPILL_THRESHOLD_ENV = "T3_SQLITE_OUTPUT_SPILL_THRESHOLD_BYTES";
+export const SPILL_PREVIEW_ENV = "T3_SQLITE_OUTPUT_SPILL_PREVIEW_BYTES";
+const MIN_THRESHOLD_BYTES = 4096;
+const DEFAULT_PREVIEW_BYTES = 4096;
+
+export const SPILLED_OUTPUT_UNAVAILABLE_MARKER =
+  "\n[Only a preview is shown: the full output file is missing or damaged.]";
+
+const byteSetting = (name: string) =>
+  Effect.gen(function* () {
+    const bytes = Number((yield* Config.String(name).pipe(Config.withDefault(""))).trim());
+    return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
+  }).pipe(Effect.orElseSucceed(() => undefined));
+
+const sha256Of = (bytes: Buffer) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+
+/** The first `maxBytes` of UTF-8, without cutting a character. */
+function utf8Head(bytes: Buffer, maxBytes: number): string {
+  let end = Math.min(maxBytes, bytes.length);
+  while (end > 0 && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+  return bytes.toString("utf8", 0, end);
+}
+
+/** Blob names are SHA-256 digests; anything else must never become a path. */
+const BLOB_NAME = /^[a-f0-9]{64}$/;
+
+// NOFOLLOW refuses a symlink and NONBLOCK keeps a FIFO from stalling the open. A platform
+// without one of them leaves it undefined, which ORs in as 0.
+const BLOB_OPEN_FLAGS =
+  NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
+
+/**
+ * The last `keepBytes` of a blob that still hashes to its name, or nothing. Read asynchronously in
+ * chunks so a large blob does not hold the event loop, and only the kept tail stays in memory.
+ */
+async function readIntactBlob(
+  path: string,
+  sha256: string,
+  byteLength: number,
+  keepBytes: number,
+): Promise<Buffer | undefined> {
+  try {
+    const file = await NodeFS.promises.open(path, BLOB_OPEN_FLAGS);
+    try {
+      const stats = await file.stat();
+      if (!stats.isFile() || stats.size !== byteLength) return undefined;
+      const chunkBytes = 64 * 1024;
+      const keep = Math.min(keepBytes, byteLength);
+      const buffer = Buffer.allocUnsafe(keep === byteLength ? byteLength + 1 : keep + chunkBytes);
+      const hash = NodeCrypto.createHash("sha256");
+      let total = 0;
+      let held = 0;
+      // At most one byte past the size is read, which is enough to see that the file grew.
+      while (total <= byteLength) {
+        if (keep < byteLength && held > keep) {
+          buffer.copyWithin(0, held - keep, held);
+          held = keep;
+        }
+        const length = Math.min(chunkBytes, byteLength + 1 - total);
+        const { bytesRead } = await file.read(buffer, held, length, null);
+        if (bytesRead === 0) break;
+        hash.update(buffer.subarray(held, held + bytesRead));
+        held += bytesRead;
+        total += bytesRead;
+      }
+      if (total !== byteLength || hash.digest("hex") !== sha256) return undefined;
+      return buffer.subarray(Math.max(0, held - keep), held);
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Syncs `<stateDir>/blobs/tool-output`, `blobs` and `stateDir`: a new directory survives a crash
+ * only once its parent is synced too. A run that reuses a blob cannot tell whether that happened.
+ */
+async function syncBlobDirectories(directory: string): Promise<void> {
+  const parent = NodePath.dirname(directory);
+  // The set drops repeats, which appear when a parent is already the filesystem root.
+  for (const path of new Set([directory, parent, NodePath.dirname(parent)])) {
+    const folder = await NodeFS.promises.open(path, "r");
+    try {
+      await folder.sync();
+    } finally {
+      await folder.close();
+    }
+  }
+}
+
+/** Writes not yet settled, by target path, so no caller sees a rename before its directory sync. */
+const inFlightWrites = new Map<string, Promise<boolean>>();
+
+/**
+ * Durable before it resolves true: the row that drops the full text is written afterwards. Never
+ * rejects. Call it before the writing transaction opens, never inside it.
+ */
+function writeBlob(directory: string, sha256: string, bytes: Buffer): Promise<boolean> {
+  const target = NodePath.join(directory, sha256);
+  const pending = inFlightWrites.get(target);
+  if (pending !== undefined) return pending;
+  const write = storeBlob(directory, target, sha256, bytes).finally(() => {
+    inFlightWrites.delete(target);
+  });
+  inFlightWrites.set(target, write);
+  return write;
+}
+
+async function storeBlob(
+  directory: string,
+  target: string,
+  sha256: string,
+  bytes: Buffer,
+): Promise<boolean> {
+  if ((await readIntactBlob(target, sha256, bytes.length, 0)) !== undefined) {
+    // The file may come from a rename that was never synced, such as one cut short by a restart.
+    return syncBlobDirectories(directory).then(
+      () => true,
+      () => false,
+    );
+  }
+  const temporary = `${target}.${NodeCrypto.randomUUID()}.tmp`;
+  try {
+    await NodeFS.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+    const file = await NodeFS.promises.open(temporary, "wx", 0o600);
+    try {
+      await file.writeFile(bytes);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await NodeFS.promises.rename(temporary, target);
+    await syncBlobDirectories(directory);
+    return true;
+  } catch {
+    // A leftover temporary file is never read.
+    await NodeFS.promises.rm(temporary, { force: true }).catch(() => undefined);
+    return false;
+  }
+}
+
+/**
+ * Paths of the blobs found durable for the write that provides it. Preparing returns the set and the
+ * writer provides it to its stores, so it is collected with that write and nothing accumulates.
+ */
+export const PreparedToolOutput = Context.Reference<ReadonlySet<string>>(
+  "t3/orchestration-v2/toolOutputSpill/PreparedToolOutput",
+  { defaultValue: () => new Set<string>() },
+);
+
+export const makeToolOutputSpill = Effect.gen(function* () {
+  const config = yield* Effect.serviceOption(ServerConfig);
+  const directory = Option.getOrUndefined(config)?.toolOutputBlobsDir;
+  const configured = yield* byteSetting(SPILL_THRESHOLD_ENV);
+  const threshold =
+    configured !== undefined && configured >= MIN_THRESHOLD_BYTES ? configured : undefined;
+  const previewBytes = (yield* byteSetting(SPILL_PREVIEW_ENV)) ?? DEFAULT_PREVIEW_BYTES;
+
+  /** The bytes an item would move out of SQLite, if it can be moved safely. */
+  const spillable = (item: OrchestrationV2TurnItem) => {
+    if (threshold === undefined || directory === undefined) return undefined;
+    if (item.type !== "command_execution" || isOrchestrationV2WorkActive(item.status)) {
+      return undefined;
+    }
+    const output = item.output;
+    // An item that already has a reference holds a preview, not the output.
+    if (item.outputRef !== undefined || output === undefined) return undefined;
+    if (Buffer.byteLength(output, "utf8") <= threshold) return undefined;
+    // MCP Apps are dynamic tool items, already excluded by type; images stay readable inline.
+    if (toolOutputImages(output).length > 0) return undefined;
+    const bytes = Buffer.from(output, "utf8");
+    // A lone surrogate survives JSON but not a UTF-8 file.
+    if (bytes.toString("utf8") !== output) return undefined;
+    const sha256 = sha256Of(bytes);
+    const path = NodePath.join(directory, sha256);
+    return { command: item, directory, threshold, bytes, sha256, path };
+  };
+
+  const prepareInto = (prepared: Set<string>, item: OrchestrationV2TurnItem): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const blob = spillable(item);
+      if (blob === undefined) return Effect.void;
+      return Effect.promise(async () => {
+        if (await writeBlob(blob.directory, blob.sha256, blob.bytes)) prepared.add(blob.path);
+      });
+    });
+
+  /** Writes or verifies the item's blob. Run this before the transaction that stores the item. */
+  const prepareItem = (item: OrchestrationV2TurnItem): Effect.Effect<ReadonlySet<string>> =>
+    Effect.suspend(() => {
+      const prepared = new Set<string>();
+      return Effect.as(prepareInto(prepared, item), prepared);
+    });
+
+  const prepareEvents = (
+    events: ReadonlyArray<OrchestrationV2DomainEvent>,
+  ): Effect.Effect<ReadonlySet<string>> =>
+    Effect.suspend(() => {
+      const prepared = new Set<string>();
+      return Effect.as(
+        Effect.forEach(
+          events,
+          (event) =>
+            event.type === "turn-item.updated" ? prepareInto(prepared, event.payload) : Effect.void,
+          { discard: true },
+        ),
+        prepared,
+      );
+    });
+
+  const storedForm = (
+    item: OrchestrationV2TurnItem,
+    prepared: ReadonlySet<string>,
+  ): OrchestrationV2TurnItem => {
+    const blob = spillable(item);
+    if (blob === undefined || !prepared.has(blob.path)) return item;
+    const command = blob.command;
+    return {
+      ...command,
+      output: utf8Head(blob.bytes, Math.min(previewBytes, blob.threshold - 1)),
+      outputRef: { sha256: blob.sha256, byteLength: blob.bytes.length },
+      // Without an exit code, failure is read from the output, which the preview may cut off.
+      ...(command.exitCode === undefined && commandIndicatesFailure(command)
+        ? { outputIndicatesFailure: true }
+        : {}),
+    };
+  };
+
+  /**
+   * The stored form of an item, with no file I/O. An item whose blob is not in PreparedToolOutput
+   * keeps its full output.
+   */
+  const spillItem = (item: OrchestrationV2TurnItem): Effect.Effect<OrchestrationV2TurnItem> =>
+    Effect.map(PreparedToolOutput, (prepared) => storedForm(item, prepared));
+
+  const spillEvent = (
+    event: OrchestrationV2DomainEvent,
+  ): Effect.Effect<OrchestrationV2DomainEvent> => {
+    if (event.type !== "turn-item.updated") return Effect.succeed(event);
+    return Effect.map(spillItem(event.payload), (payload) =>
+      payload === event.payload ? event : { ...event, payload },
+    );
+  };
+
+  /** The intact bytes behind a reference, unless it cannot name a file. */
+  const readReferenced = (
+    sha256: string,
+    byteLength: number,
+    keepBytes: number,
+  ): Effect.Effect<Buffer | undefined> => {
+    if (directory === undefined || !BLOB_NAME.test(sha256)) return Effect.undefined;
+    const path = NodePath.join(directory, sha256);
+    return Effect.promise(() => readIntactBlob(path, sha256, byteLength, keepBytes));
+  };
+
+  /** Whether restoring this reference would yield the full output. */
+  const canRestore = (sha256: string, byteLength: number): Effect.Effect<boolean> =>
+    readReferenced(sha256, byteLength, 0).pipe(Effect.map((bytes) => bytes !== undefined));
+
+  /**
+   * The full output again, or the preview with a marker when its file cannot be trusted. Reading
+   * the file takes a while, so run this outside SQLite transactions. A caller that only shows the
+   * end of the output passes `tailChars` and gets at least that much of it.
+   */
+  const restoreItem = <T extends OrchestrationV2TurnItem>(
+    item: T,
+    tailChars?: number,
+  ): Effect.Effect<T> => {
+    if (item.type !== "command_execution" || item.outputRef === undefined) {
+      return Effect.succeed(item);
+    }
+    const { sha256, byteLength } = item.outputRef;
+    // UTF-8 takes at most 3 bytes per UTF-16 unit; 3 more cover a character cut at the start.
+    const keepBytes = tailChars === undefined ? byteLength : tailChars * 3 + 3;
+    return readReferenced(sha256, byteLength, keepBytes).pipe(
+      Effect.map((bytes): T => {
+        if (bytes === undefined) {
+          // The reference stays for when the file returns, so a second restore must not mark again.
+          return item.output?.endsWith(SPILLED_OUTPUT_UNAVAILABLE_MARKER)
+            ? item
+            : { ...item, output: `${item.output ?? ""}${SPILLED_OUTPUT_UNAVAILABLE_MARKER}` };
+        }
+        const { outputRef: _outputRef, ...stored } = item;
+        let start = 0;
+        if (bytes.length < byteLength) {
+          while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+        }
+        return { ...stored, output: bytes.toString("utf8", start) } as T;
+      }),
+    );
+  };
+
+  return { prepareItem, prepareEvents, spillItem, spillEvent, restoreItem, canRestore };
+});

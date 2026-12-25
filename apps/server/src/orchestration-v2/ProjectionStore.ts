@@ -15,6 +15,7 @@ import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
 import { makeThreadFind } from "./ThreadFind.ts";
+import { makeToolOutputSpill } from "./toolOutputSpill.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import type {
@@ -2828,6 +2829,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const digests = yield* Digest.Digest;
+    const toolOutput = yield* makeToolOutputSpill;
 
     // SQLite uses the partial conversation index of migration 082 only for this exact predicate.
     const CONVERSATION_INDEX_EXCLUDED_TYPES = sql.literal(
@@ -3819,7 +3821,8 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
               break;
             }
             case "turn-item.updated": {
-              const payloadJson = encoded ?? (yield* encodeTurnItemPayload(event.payload));
+              const payloadJson =
+                encoded ?? (yield* encodeTurnItemPayload(yield* toolOutput.spillItem(event.payload)));
               const updatedAt = yield* encodePayloadTimestamp(event.payload.updatedAt);
               const payload = encoded === undefined ? payloadJson : insertedPayload;
               const insert = sql`
@@ -7436,6 +7439,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
         );
 
     // Sort only keys, never payloads. A single SQLite snapshot keeps rowids stable across pages.
+    // `visit` sees rows as stored, inside that transaction: callers restore spilled output after it.
     const visitHistory = Effect.fn("ProjectionStore.visitHistory")(
       function* (
         threadId: ThreadId,
@@ -7501,6 +7505,12 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
         sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
     );
 
+    // Only the tail that compaction keeps is read back, then compacted to the exact length.
+    const restoreHandoffItem = (item: OrchestrationV2TurnItem) =>
+      toolOutput
+        .restoreItem(item, HANDOFF_COMMAND_OUTPUT_CHARS + 1)
+        .pipe(Effect.map(compactHandoffItem));
+
     const getTurnStartHistory: ProjectionStoreV2Shape["getTurnStartHistory"] = Effect.fn(
       "ProjectionStore.getTurnStartHistory",
     )(function* (threadId, runIds) {
@@ -7508,7 +7518,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
       yield* visitHistory(threadId, runIds, { mode: "turn-start" }, (item) =>
         items.push(compactHandoffItem(item)),
       );
-      return items;
+      return yield* Effect.forEach(items, restoreHandoffItem);
     });
 
     const getHandoffItems: ProjectionStoreV2Shape["getHandoffItems"] = Effect.fn(
@@ -7518,16 +7528,21 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
       yield* visitHistory(threadId, runIds, { mode: "all" }, (item) =>
         items.push(compactHandoffItem(item)),
       );
-      return items;
+      return yield* Effect.forEach(items, restoreHandoffItem);
     });
 
     const sumTurnStartHistory: ProjectionStoreV2Shape["sumTurnStartHistory"] = Effect.fn(
       "ProjectionStore.sumTurnStartHistory",
     )(function* (threadId, cost) {
       let sum = 0;
+      // A spilled output is costed once its file has been read, after the transaction.
+      const spilled: OrchestrationV2TurnItem[] = [];
       yield* visitHistory(threadId, undefined, { mode: "turn-start" }, (item) => {
-        sum += cost(item);
+        if (item.type === "command_execution" && item.outputRef !== undefined) spilled.push(item);
+        else sum += cost(item);
       });
+      // One at a time, so only one full output is in memory.
+      for (const item of spilled) sum += cost(yield* toolOutput.restoreItem(item));
       return sum;
     });
 
@@ -7559,7 +7574,9 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
         { mode: "switch", skip: (id) => items.push({ id, skipped: true }) },
         (item) => items.push(compactHandoffItem(item)),
       );
-      return items;
+      return yield* Effect.forEach(items, (item): Effect.Effect<ProviderSwitchHistoryItem> =>
+        "skipped" in item ? Effect.succeed(item) : restoreHandoffItem(item),
+      );
     });
 
     const getTurnItemTail: ProjectionStoreV2Shape["getTurnItemTail"] = Effect.fn(
@@ -8947,7 +8964,12 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
       threadId,
       limit,
     ) =>
-      sql<{ bytes: number }>`
+      sql<{
+        sha256: string | null;
+        byteLength: number | null;
+        items: number;
+        bytes: number;
+      }>`
         WITH tool_rows AS (
           SELECT payload_json FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ${threadId}
@@ -8960,21 +8982,42 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
               WHERE thread_id = ${threadId} AND status = 'rolled_back'
             ))
         )
-        SELECT CASE
-          WHEN (SELECT COALESCE(SUM(octet_length(payload_json)), 0) FROM tool_rows) <= ${limit}
-            THEN 0
-          ELSE (
-            -- json_valid is false past SQLite's nesting limit, where json_tree would fail.
-            SELECT COALESCE(SUM(CASE WHEN json_valid(payload_json) THEN (
-              SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
-              FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
-              WHERE leaf.type = 'text'
-            ) ELSE 0 END), 0)
-            FROM tool_rows
-          )
-        END AS bytes
+        -- json_valid is false past SQLite's nesting limit, where json_tree would fail.
+        SELECT
+          CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.outputRef.sha256') END AS sha256,
+          CASE WHEN json_valid(payload_json)
+            THEN json_extract(payload_json, '$.outputRef.byteLength') END AS byteLength,
+          COUNT(*) AS items,
+          COALESCE(SUM(CASE WHEN json_valid(payload_json) THEN (
+            SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
+            FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
+            WHERE leaf.type = 'text'
+          ) ELSE 0 END), 0) AS bytes
+        FROM tool_rows
+        WHERE (
+          SELECT COALESCE(SUM(octet_length(payload_json) + CASE WHEN json_valid(payload_json)
+            THEN COALESCE(json_extract(payload_json, '$.outputRef.byteLength'), 0) ELSE 0 END), 0)
+          FROM tool_rows
+        ) > ${limit}
+        GROUP BY 1, 2
       `.pipe(
-        Effect.map((rows) => rows[0]?.bytes ?? 0),
+        // The query has finished here, so hashing the files holds no SQLite connection.
+        Effect.flatMap((rows) =>
+          Effect.gen(function* () {
+            // A spilled output counts by its file's size only while that file can be restored;
+            // otherwise by the stored preview, so a missing file never rejects the export.
+            let floor = rows.reduce((sum, row) => sum + row.bytes, 0);
+            for (const row of rows) {
+              if (floor > limit) break;
+              if (row.sha256 === null || row.byteLength === null) continue;
+              if (yield* toolOutput.canRestore(row.sha256, row.byteLength)) {
+                floor += row.byteLength * row.items - row.bytes;
+              }
+            }
+            return floor;
+          }),
+        ),
         Effect.mapError(controlReadError(threadId)),
       );
     const getRunCount: ProjectionStoreV2Shape["getRunCount"] = (threadId) =>
@@ -9076,6 +9119,10 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
               commands.length === 1 ? { ...item, detail: commands[0]!.command } : item,
             ),
           );
+        }),
+        Effect.flatMap((item) => {
+          if (item === null) return Effect.succeed(null);
+          return toolOutput.restoreItem(item);
         }),
         Effect.mapError(controlReadError(threadId)),
       );
