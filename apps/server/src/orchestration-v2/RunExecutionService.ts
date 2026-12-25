@@ -75,6 +75,7 @@ import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { makeTurnAdmissionController } from "./TurnAdmissionController.ts";
 import { userFacingDatabaseErrorMessage } from "./UserFacingErrors.ts";
+import { makeToolOutputSpill } from "./toolOutputSpill.ts";
 
 export interface ProviderEventRoutingState {
   readonly ownedThreadIds: ReadonlySet<ThreadId>;
@@ -806,6 +807,7 @@ export const layer: Layer.Layer<
     const checkpointService = yield* CheckpointService.CheckpointServiceV2;
     const viewers = yield* ThreadViewers;
     const eventSink = yield* EventSink.EventSinkV2;
+    const toolOutput = yield* makeToolOutputSpill;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -2315,9 +2317,15 @@ export const layer: Layer.Layer<
         });
         const consumeEvents = eventSink
           .consumeProviderEvents(
-            // Image reads happen here, before an event can join the shared provider commit.
+            // Image reads and output blob writes happen here, before an event can join the
+            // shared provider commit.
             eventSubscription.events.pipe(
               Stream.mapEffect(withMessageMediaSizes),
+              Stream.tap((event) =>
+                event.type === "turn_item.updated"
+                  ? toolOutput.prepareItem(event.turnItem)
+                  : Effect.void,
+              ),
               Stream.merge(Stream.fromQueue(idleFlushTicks), { haltStrategy: "left" }),
             ),
             (event) =>

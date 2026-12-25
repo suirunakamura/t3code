@@ -49,32 +49,6 @@ const BLOB_OPEN_FLAGS =
   NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
 
 /**
- * The bytes of a regular file of the expected size. The checks and the read use one descriptor,
- * so a file swapped in between cannot pass, and at most one byte past the size is read.
- */
-function readIfPresent(path: string, byteLength: number): Buffer | undefined {
-  try {
-    const file = NodeFS.openSync(path, BLOB_OPEN_FLAGS);
-    try {
-      const stats = NodeFS.fstatSync(file);
-      if (!stats.isFile() || stats.size !== byteLength) return undefined;
-      const bytes = Buffer.allocUnsafe(byteLength + 1);
-      let total = 0;
-      while (total < bytes.length) {
-        const read = NodeFS.readSync(file, bytes, total, bytes.length - total, null);
-        if (read === 0) break;
-        total += read;
-      }
-      return total === byteLength ? bytes.subarray(0, total) : undefined;
-    } finally {
-      NodeFS.closeSync(file);
-    }
-  } catch {
-    return undefined;
-  }
-}
-
-/**
  * The last `keepBytes` of a blob that still hashes to its name, or nothing. Read asynchronously in
  * chunks so a large blob does not hold the event loop, and only the kept tail stays in memory.
  */
@@ -118,37 +92,43 @@ async function readIntactBlob(
   }
 }
 
-/** Durable before it returns: the row that drops the full text is written afterwards. */
-function writeBlob(directory: string, sha256: string, bytes: Buffer): boolean {
+/**
+ * Durable before it resolves true: the row that drops the full text is written afterwards. Never
+ * rejects. Call it before the writing transaction opens, never inside it.
+ */
+async function writeBlob(directory: string, sha256: string, bytes: Buffer): Promise<boolean> {
   const target = NodePath.join(directory, sha256);
-  if (readIfPresent(target, bytes.length)?.equals(bytes) === true) return true;
+  if ((await readIntactBlob(target, sha256, bytes.length, 0)) !== undefined) return true;
   const temporary = `${target}.${NodeCrypto.randomUUID()}.tmp`;
   try {
-    NodeFS.mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const file = NodeFS.openSync(temporary, "wx", 0o600);
+    await NodeFS.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+    const file = await NodeFS.promises.open(temporary, "wx", 0o600);
     try {
-      NodeFS.writeFileSync(file, bytes);
-      NodeFS.fsyncSync(file);
+      await file.writeFile(bytes);
+      await file.sync();
     } finally {
-      NodeFS.closeSync(file);
+      await file.close();
     }
-    NodeFS.renameSync(temporary, target);
-    const folder = NodeFS.openSync(directory, "r");
+    await NodeFS.promises.rename(temporary, target);
+    const folder = await NodeFS.promises.open(directory, "r");
     try {
-      NodeFS.fsyncSync(folder);
+      await folder.sync();
     } finally {
-      NodeFS.closeSync(folder);
+      await folder.close();
     }
     return true;
   } catch {
-    try {
-      NodeFS.rmSync(temporary, { force: true });
-    } catch {
-      // A leftover temporary file is never read.
-    }
+    // A leftover temporary file is never read.
+    await NodeFS.promises.rm(temporary, { force: true }).catch(() => undefined);
     return false;
   }
 }
+
+/**
+ * Blobs this process has found durable, by path. Shared by every instance: one service prepares a
+ * blob before the transaction, the stores then look it up here without touching the file system.
+ */
+const durableBlobs = new Set<string>();
 
 export const makeToolOutputSpill = Effect.gen(function* () {
   const config = yield* Effect.serviceOption(ServerConfig);
@@ -158,27 +138,58 @@ export const makeToolOutputSpill = Effect.gen(function* () {
     configured !== undefined && configured >= MIN_THRESHOLD_BYTES ? configured : undefined;
   const previewBytes = (yield* byteSetting(SPILL_PREVIEW_ENV)) ?? DEFAULT_PREVIEW_BYTES;
 
-  /** The stored form of an item. Anything that cannot be moved safely stays as it is. */
-  const spillItem = (item: OrchestrationV2TurnItem): OrchestrationV2TurnItem => {
-    if (threshold === undefined || directory === undefined) return item;
-    if (item.type !== "command_execution" || isOrchestrationV2WorkActive(item.status)) return item;
+  /** The bytes an item would move out of SQLite, if it can be moved safely. */
+  const spillable = (item: OrchestrationV2TurnItem) => {
+    if (threshold === undefined || directory === undefined) return undefined;
+    if (item.type !== "command_execution" || isOrchestrationV2WorkActive(item.status)) {
+      return undefined;
+    }
     const output = item.output;
     // An item that already has a reference holds a preview, not the output.
-    if (item.outputRef !== undefined || output === undefined) return item;
-    if (Buffer.byteLength(output, "utf8") <= threshold) return item;
+    if (item.outputRef !== undefined || output === undefined) return undefined;
+    if (Buffer.byteLength(output, "utf8") <= threshold) return undefined;
     // MCP Apps are dynamic tool items, already excluded by type; images stay readable inline.
-    if (toolOutputImages(output).length > 0) return item;
+    if (toolOutputImages(output).length > 0) return undefined;
     const bytes = Buffer.from(output, "utf8");
     // A lone surrogate survives JSON but not a UTF-8 file.
-    if (bytes.toString("utf8") !== output) return item;
+    if (bytes.toString("utf8") !== output) return undefined;
     const sha256 = sha256Of(bytes);
-    if (!writeBlob(directory, sha256, bytes)) return item;
+    const path = NodePath.join(directory, sha256);
+    return { command: item, directory, threshold, bytes, sha256, path };
+  };
+
+  /** Writes or verifies the item's blob. Run this before the transaction that stores the item. */
+  const prepareItem = (item: OrchestrationV2TurnItem): Effect.Effect<void> =>
+    Effect.suspend(() => {
+      const blob = spillable(item);
+      if (blob === undefined) return Effect.void;
+      return Effect.promise(async () => {
+        if (await writeBlob(blob.directory, blob.sha256, blob.bytes)) durableBlobs.add(blob.path);
+        else durableBlobs.delete(blob.path);
+      });
+    });
+
+  const prepareEvents = (events: ReadonlyArray<OrchestrationV2DomainEvent>): Effect.Effect<void> =>
+    Effect.forEach(
+      events,
+      (event) => (event.type === "turn-item.updated" ? prepareItem(event.payload) : Effect.void),
+      { discard: true },
+    );
+
+  /**
+   * The stored form of an item, with no file I/O. An item whose blob was not prepared keeps its
+   * full output.
+   */
+  const spillItem = (item: OrchestrationV2TurnItem): OrchestrationV2TurnItem => {
+    const blob = spillable(item);
+    if (blob === undefined || !durableBlobs.has(blob.path)) return item;
+    const command = blob.command;
     return {
-      ...item,
-      output: utf8Head(bytes, Math.min(previewBytes, threshold - 1)),
-      outputRef: { sha256, byteLength: bytes.length },
+      ...command,
+      output: utf8Head(blob.bytes, Math.min(previewBytes, blob.threshold - 1)),
+      outputRef: { sha256: blob.sha256, byteLength: blob.bytes.length },
       // Without an exit code, failure is read from the output, which the preview may cut off.
-      ...(item.exitCode === undefined && commandIndicatesFailure(item)
+      ...(command.exitCode === undefined && commandIndicatesFailure(command)
         ? { outputIndicatesFailure: true }
         : {}),
     };
@@ -238,5 +249,5 @@ export const makeToolOutputSpill = Effect.gen(function* () {
     );
   };
 
-  return { spillItem, spillEvent, restoreItem, canRestore };
+  return { prepareItem, prepareEvents, spillItem, spillEvent, restoreItem, canRestore };
 });

@@ -42,6 +42,7 @@ import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
+import { makeToolOutputSpill } from "./toolOutputSpill.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -557,6 +558,14 @@ const layerBase: Layer.Layer<
       };
     });
 
+    const toolOutput = yield* makeToolOutputSpill;
+    // Tool output blobs are written here, before a write opens its transaction. A write that
+    // joins an open one does no file I/O, and an unprepared output stays in SQLite.
+    const prepareToolOutput = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
+      Effect.flatMap(Effect.serviceOption(sql.transactionService), (existing) =>
+        Option.isSome(existing) ? Effect.void : toolOutput.prepareEvents(events),
+      );
+
     const normalizeEvents = (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
@@ -727,6 +736,7 @@ const layerBase: Layer.Layer<
         "orchestration_v2.thread_id": input.events[0]?.threadId ?? null,
       });
 
+      yield* prepareToolOutput(input.events);
       const batch = yield* CurrentProviderBatch;
       if (batch !== undefined) batch.eventCount += input.events.length;
       const event = input.events[0];
@@ -803,20 +813,20 @@ const layerBase: Layer.Layer<
           const preCheck = yield* timed(
             "preCheckMs",
             Effect.gen(function* () {
-          if (
-            input.skipUnchangedNode &&
-            event?.type === "node.updated" &&
-            input.events.length === 1 &&
-            (yield* projectionStore.isNodeStored(event.payload))
-          )
-            return { skip: true as const, events: input.events };
-          if (input.onlyIf !== undefined && !(yield* input.onlyIf)) {
-            return { skip: true as const, events: input.events };
-          }
-          // Check ownership in the same transaction that claims the native session.
-          const imported = input.unlessNativeThreadOwned;
-          if (imported?.nativeThreadRef != null) {
-            const owners = yield* sql`
+              if (
+                input.skipUnchangedNode &&
+                event?.type === "node.updated" &&
+                input.events.length === 1 &&
+                (yield* projectionStore.isNodeStored(event.payload))
+              )
+                return { skip: true as const, events: input.events };
+              if (input.onlyIf !== undefined && !(yield* input.onlyIf)) {
+                return { skip: true as const, events: input.events };
+              }
+              // Check ownership in the same transaction that claims the native session.
+              const imported = input.unlessNativeThreadOwned;
+              if (imported?.nativeThreadRef != null) {
+                const owners = yield* sql`
               SELECT provider_thread_id
               FROM orchestration_v2_projection_provider_threads
               WHERE driver = ${imported.driver}
@@ -825,14 +835,14 @@ const layerBase: Layer.Layer<
                 AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${imported.nativeThreadRef.nativeId}
               LIMIT 1
             `;
-            if (owners.length > 0) return { skip: true as const, events: input.events };
-          }
-          // Checkpoint capture can finish after a cohort writer reads its parent run.
-          // Merge in this transaction so the event log and projection keep that completion.
-          const events = input.updateDelegatedCompletionOnly
-            ? yield* updateDelegatedCompletionOnly(input.events, () => true)
-            : input.events;
-          return { skip: false as const, events };
+                if (owners.length > 0) return { skip: true as const, events: input.events };
+              }
+              // Checkpoint capture can finish after a cohort writer reads its parent run.
+              // Merge in this transaction so the event log and projection keep that completion.
+              const events = input.updateDelegatedCompletionOnly
+                ? yield* updateDelegatedCompletionOnly(input.events, () => true)
+                : input.events;
+              return { skip: false as const, events };
             }),
           );
           if (preCheck.skip) return { committed: [], outcomes: [] };
@@ -890,6 +900,7 @@ const layerBase: Layer.Layer<
           "orchestration_v2.thread_id": input.threadId,
         });
 
+        yield* prepareToolOutput(input.events);
         return yield* commitThenPublish(
           [input.threadId, ...projectedThreadIds(input.events)],
           Effect.gen(function* () {
@@ -984,6 +995,7 @@ const layerBase: Layer.Layer<
         "orchestration_v2.expected_last_run_ordinal": input.expectedLastRunOrdinal,
       });
 
+      yield* prepareToolOutput(input.events);
       return yield* commitThenPublish(
         projectedThreadIds(input.events),
         Effect.gen(function* () {
@@ -1038,26 +1050,30 @@ const layerBase: Layer.Layer<
       expectedJson: string,
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
     ) =>
-      commitThenPublish(
-        projectedThreadIds(events),
-        Effect.gen(function* () {
-          const rows = yield* readStoredPayload;
-          if (rows[0]?.payload_json !== expectedJson) {
-            return {
-              committed: false as const,
-              storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
-            };
-          }
+      prepareToolOutput(events).pipe(
+        Effect.andThen(
+          commitThenPublish(
+            projectedThreadIds(events),
+            Effect.gen(function* () {
+              const rows = yield* readStoredPayload;
+              if (rows[0]?.payload_json !== expectedJson) {
+                return {
+                  committed: false as const,
+                  storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
+                };
+              }
 
-          const normalized = yield* normalizeEvents(events);
-          const storedEvents = yield* eventStore.append({ events: normalized });
-          const outcomes = yield* applyStoredEvents(storedEvents);
-          return { committed: true as const, storedEvents, outcomes };
-        }),
-        (result) =>
-          result.committed
-            ? publishStoredEvents(result.storedEvents, result.outcomes)
-            : Effect.void,
+              const normalized = yield* normalizeEvents(events);
+              const storedEvents = yield* eventStore.append({ events: normalized });
+              const outcomes = yield* applyStoredEvents(storedEvents);
+              return { committed: true as const, storedEvents, outcomes };
+            }),
+            (result) =>
+              result.committed
+                ? publishStoredEvents(result.storedEvents, result.outcomes)
+                : Effect.void,
+          ),
+        ),
       );
 
     const writeIfProviderThreadUnchangedEffect = Effect.fn(
@@ -1145,6 +1161,7 @@ const layerBase: Layer.Layer<
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
+      yield* prepareToolOutput(input.events);
       const result = yield* commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
         Effect.gen(function* () {
