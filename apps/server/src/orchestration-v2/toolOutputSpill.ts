@@ -75,31 +75,46 @@ function readIfPresent(path: string, byteLength: number): Buffer | undefined {
 }
 
 /**
- * Whether the file still hashes to its name. Read asynchronously in chunks, so a large blob costs
- * no memory and does not hold the event loop.
+ * The last `keepBytes` of a blob that still hashes to its name, or nothing. Read asynchronously in
+ * chunks so a large blob does not hold the event loop, and only the kept tail stays in memory.
  */
-async function hasIntactBlob(path: string, sha256: string, byteLength: number): Promise<boolean> {
+async function readIntactBlob(
+  path: string,
+  sha256: string,
+  byteLength: number,
+  keepBytes: number,
+): Promise<Buffer | undefined> {
   try {
     const file = await NodeFS.promises.open(path, BLOB_OPEN_FLAGS);
     try {
       const stats = await file.stat();
-      if (!stats.isFile() || stats.size !== byteLength) return false;
+      if (!stats.isFile() || stats.size !== byteLength) return undefined;
+      const chunkBytes = 64 * 1024;
+      const keep = Math.min(keepBytes, byteLength);
+      const buffer = Buffer.allocUnsafe(keep === byteLength ? byteLength + 1 : keep + chunkBytes);
       const hash = NodeCrypto.createHash("sha256");
-      const chunk = Buffer.allocUnsafe(64 * 1024);
       let total = 0;
+      let held = 0;
+      // At most one byte past the size is read, which is enough to see that the file grew.
       while (total <= byteLength) {
-        const length = Math.min(chunk.length, byteLength + 1 - total);
-        const { bytesRead } = await file.read(chunk, 0, length, null);
+        if (keep < byteLength && held > keep) {
+          buffer.copyWithin(0, held - keep, held);
+          held = keep;
+        }
+        const length = Math.min(chunkBytes, byteLength + 1 - total);
+        const { bytesRead } = await file.read(buffer, held, length, null);
         if (bytesRead === 0) break;
+        hash.update(buffer.subarray(held, held + bytesRead));
+        held += bytesRead;
         total += bytesRead;
-        hash.update(chunk.subarray(0, bytesRead));
       }
-      return total === byteLength && hash.digest("hex") === sha256;
+      if (total !== byteLength || hash.digest("hex") !== sha256) return undefined;
+      return buffer.subarray(Math.max(0, held - keep), held);
     } finally {
       await file.close();
     }
   } catch {
-    return false;
+    return undefined;
   }
 }
 
@@ -175,34 +190,52 @@ export const makeToolOutputSpill = Effect.gen(function* () {
     return payload === event.payload ? event : { ...event, payload };
   };
 
-  /** Where a reference's file would be, unless the reference cannot name one. */
-  const blobPath = (sha256: string) =>
-    directory === undefined || !BLOB_NAME.test(sha256)
-      ? undefined
-      : NodePath.join(directory, sha256);
-
-  /** Whether restoring this reference would yield the full output. */
-  const canRestore = (sha256: string, byteLength: number): Effect.Effect<boolean> => {
-    const path = blobPath(sha256);
-    return path === undefined
-      ? Effect.succeed(false)
-      : Effect.promise(() => hasIntactBlob(path, sha256, byteLength));
+  /** The intact bytes behind a reference, unless it cannot name a file. */
+  const readReferenced = (
+    sha256: string,
+    byteLength: number,
+    keepBytes: number,
+  ): Effect.Effect<Buffer | undefined> => {
+    if (directory === undefined || !BLOB_NAME.test(sha256)) return Effect.undefined;
+    const path = NodePath.join(directory, sha256);
+    return Effect.promise(() => readIntactBlob(path, sha256, byteLength, keepBytes));
   };
 
-  /** The full output again, or the preview with a marker when its file cannot be trusted. */
-  const restoreItem = <T extends OrchestrationV2TurnItem>(item: T): T => {
-    if (item.type !== "command_execution" || item.outputRef === undefined) return item;
-    const { sha256, byteLength } = item.outputRef;
-    const path = blobPath(sha256);
-    const bytes = path === undefined ? undefined : readIfPresent(path, byteLength);
-    if (bytes === undefined || bytes.length !== byteLength || sha256Of(bytes) !== sha256) {
-      // The reference stays for when the file returns, so a second restore must not mark again.
-      return item.output?.endsWith(SPILLED_OUTPUT_UNAVAILABLE_MARKER)
-        ? item
-        : { ...item, output: `${item.output ?? ""}${SPILLED_OUTPUT_UNAVAILABLE_MARKER}` };
+  /** Whether restoring this reference would yield the full output. */
+  const canRestore = (sha256: string, byteLength: number): Effect.Effect<boolean> =>
+    readReferenced(sha256, byteLength, 0).pipe(Effect.map((bytes) => bytes !== undefined));
+
+  /**
+   * The full output again, or the preview with a marker when its file cannot be trusted. Reading
+   * the file takes a while, so run this outside SQLite transactions. A caller that only shows the
+   * end of the output passes `tailChars` and gets at least that much of it.
+   */
+  const restoreItem = <T extends OrchestrationV2TurnItem>(
+    item: T,
+    tailChars?: number,
+  ): Effect.Effect<T> => {
+    if (item.type !== "command_execution" || item.outputRef === undefined) {
+      return Effect.succeed(item);
     }
-    const { outputRef: _outputRef, ...stored } = item;
-    return { ...stored, output: bytes.toString("utf8") } as T;
+    const { sha256, byteLength } = item.outputRef;
+    // UTF-8 takes at most 3 bytes per UTF-16 unit; 3 more cover a character cut at the start.
+    const keepBytes = tailChars === undefined ? byteLength : tailChars * 3 + 3;
+    return readReferenced(sha256, byteLength, keepBytes).pipe(
+      Effect.map((bytes): T => {
+        if (bytes === undefined) {
+          // The reference stays for when the file returns, so a second restore must not mark again.
+          return item.output?.endsWith(SPILLED_OUTPUT_UNAVAILABLE_MARKER)
+            ? item
+            : { ...item, output: `${item.output ?? ""}${SPILLED_OUTPUT_UNAVAILABLE_MARKER}` };
+        }
+        const { outputRef: _outputRef, ...stored } = item;
+        let start = 0;
+        if (bytes.length < byteLength) {
+          while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start += 1;
+        }
+        return { ...stored, output: bytes.toString("utf8", start) } as T;
+      }),
+    );
   };
 
   return { spillItem, spillEvent, restoreItem, canRestore };

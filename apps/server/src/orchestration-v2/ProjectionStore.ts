@@ -7439,6 +7439,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
         );
 
     // Sort only keys, never payloads. A single SQLite snapshot keeps rowids stable across pages.
+    // `visit` sees rows as stored, inside that transaction: callers restore spilled output after it.
     const visitHistory = Effect.fn("ProjectionStore.visitHistory")(
       function* (
         threadId: ThreadId,
@@ -7496,14 +7497,19 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
             const key = keys[start]!;
             if (key.bytes === null && mode === "switch")
               options.skip(TurnItemId.make(key.turn_item_id));
-            else
-              visit(toolOutput.restoreItem(yield* decodeTurnItemPayload(payloads.get(key.rowid)!)));
+            else visit(yield* decodeTurnItemPayload(payloads.get(key.rowid)!));
           }
         }
       },
       (effect, threadId) =>
         sql.withTransaction(effect).pipe(Effect.mapError(controlReadError(threadId))),
     );
+
+    // Only the tail that compaction keeps is read back, then compacted to the exact length.
+    const restoreHandoffItem = (item: OrchestrationV2TurnItem) =>
+      toolOutput
+        .restoreItem(item, HANDOFF_COMMAND_OUTPUT_CHARS + 1)
+        .pipe(Effect.map(compactHandoffItem));
 
     const getTurnStartHistory: ProjectionStoreV2Shape["getTurnStartHistory"] = Effect.fn(
       "ProjectionStore.getTurnStartHistory",
@@ -7512,7 +7518,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
       yield* visitHistory(threadId, runIds, { mode: "turn-start" }, (item) =>
         items.push(compactHandoffItem(item)),
       );
-      return items;
+      return yield* Effect.forEach(items, restoreHandoffItem);
     });
 
     const getHandoffItems: ProjectionStoreV2Shape["getHandoffItems"] = Effect.fn(
@@ -7522,16 +7528,21 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
       yield* visitHistory(threadId, runIds, { mode: "all" }, (item) =>
         items.push(compactHandoffItem(item)),
       );
-      return items;
+      return yield* Effect.forEach(items, restoreHandoffItem);
     });
 
     const sumTurnStartHistory: ProjectionStoreV2Shape["sumTurnStartHistory"] = Effect.fn(
       "ProjectionStore.sumTurnStartHistory",
     )(function* (threadId, cost) {
       let sum = 0;
+      // A spilled output is costed once its file has been read, after the transaction.
+      const spilled: OrchestrationV2TurnItem[] = [];
       yield* visitHistory(threadId, undefined, { mode: "turn-start" }, (item) => {
-        sum += cost(item);
+        if (item.type === "command_execution" && item.outputRef !== undefined) spilled.push(item);
+        else sum += cost(item);
       });
+      // One at a time, so only one full output is in memory.
+      for (const item of spilled) sum += cost(yield* toolOutput.restoreItem(item));
       return sum;
     });
 
@@ -7563,7 +7574,9 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
         { mode: "switch", skip: (id) => items.push({ id, skipped: true }) },
         (item) => items.push(compactHandoffItem(item)),
       );
-      return items;
+      return yield* Effect.forEach(items, (item): Effect.Effect<ProviderSwitchHistoryItem> =>
+        "skipped" in item ? Effect.succeed(item) : restoreHandoffItem(item),
+      );
     });
 
     const getTurnItemTail: ProjectionStoreV2Shape["getTurnItemTail"] = Effect.fn(
@@ -9107,7 +9120,10 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
             ),
           );
         }),
-        Effect.map((item) => (item === null ? item : toolOutput.restoreItem(item))),
+        Effect.flatMap((item) => {
+          if (item === null) return Effect.succeed(null);
+          return toolOutput.restoreItem(item);
+        }),
         Effect.mapError(controlReadError(threadId)),
       );
 

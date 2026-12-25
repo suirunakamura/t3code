@@ -826,10 +826,9 @@ const make = Effect.gen(function* () {
         threadId: projection.thread.id,
         title: projection.thread.title,
         updatedAt: projection.updatedAt,
-        items: (yield* withLiveRows(projection.visibleTurnItems)).map((row) => ({
-          ...row,
-          item: toolOutput.restoreItem(row.item),
-        })),
+        items: yield* Effect.forEach(yield* withLiveRows(projection.visibleTurnItems), (row) =>
+          toolOutput.restoreItem(row.item).pipe(Effect.map((item) => ({ ...row, item }))),
+        ),
       };
       let sizeBytes = Buffer.byteLength(
         threadTranscriptHeader(yield* environment.getEnvironmentId, transcript),

@@ -202,22 +202,25 @@ export const make = Effect.gen(function* () {
         let lost: Cause.Cause<unknown> | undefined;
         let settled: Extract<OrchestrationV2TurnItem, { type: "command_execution" }> | undefined;
         let streamObserved = false;
-        const observe = (item: OrchestrationV2TurnItem | undefined, fromStream = false) =>
-          Effect.suspend(() => {
-            if (item === undefined || item.type !== "command_execution") return Effect.void;
-            if (!isOrchestrationV2WorkActive(item.status)) {
-              // An item replayed from the database may hold only the preview.
-              settled = toolOutput.restoreItem(item);
-              if (fromStream) streamObserved = true;
-            } else if (item.output !== undefined && item.output !== snapshotOutput) {
-              snapshotOutput = item.output;
-              if (fromStream) streamObserved = true;
-            } else {
-              return Effect.void;
-            }
-            subscriber.needsReplace = true;
-            return Queue.offer(wake, undefined);
-          });
+        const observe = Effect.fnUntraced(function* (
+          item: OrchestrationV2TurnItem | undefined,
+          fromStream = false,
+        ) {
+          if (item === undefined || item.type !== "command_execution") return;
+          if (!isOrchestrationV2WorkActive(item.status)) {
+            // A stream item replayed from the database may hold only the preview.
+            // `getTurnItem` has already restored the other one.
+            settled = fromStream ? yield* toolOutput.restoreItem(item) : item;
+            if (fromStream) streamObserved = true;
+          } else if (item.output !== undefined && item.output !== snapshotOutput) {
+            snapshotOutput = item.output;
+            if (fromStream) streamObserved = true;
+          } else {
+            return;
+          }
+          subscriber.needsReplace = true;
+          yield* Queue.offer(wake, undefined);
+        });
         const fromSequence = yield* eventSink.latestSequence({ threadId: target.threadId });
         yield* eventSink
           .stream({

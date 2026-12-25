@@ -4133,10 +4133,9 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(threadManagementFailure));
       const timeline = {
         ...storedTimeline,
-        items: storedTimeline.items.map((row) => ({
-          ...row,
-          item: toolOutput.restoreItem(row.item),
-        })),
+        items: yield* Effect.forEach(storedTimeline.items, (row) =>
+          toolOutput.restoreItem(row.item).pipe(Effect.map((item) => ({ ...row, item }))),
+        ),
       };
       const messageIdsByThread = new Map<ThreadId, Array<MessageId>>();
       for (const row of timeline.items) {
