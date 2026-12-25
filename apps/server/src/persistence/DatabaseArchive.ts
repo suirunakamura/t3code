@@ -7,6 +7,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as NodeFSP from "node:fs/promises";
 
 import { rebuildMessageSearch } from "../orchestration-v2/messageSearchIndex.ts";
+import { pinBlobs } from "../orchestration-v2/toolOutputSpill.ts";
 
 export class DatabaseArchiveError extends Schema.TaggedError<DatabaseArchiveError>()(
   "DatabaseArchiveError",
@@ -389,6 +390,38 @@ const countRows = Effect.fn("DatabaseArchive.countRows")(function* (
   return row?.n ?? 0;
 });
 
+// The archive keeps outputRef rows but not their blob files, so keep those from orphan removal.
+const pinArchivedBlobs = Effect.fn("DatabaseArchive.pinArchivedBlobs")(function* (
+  sql: SqlClient.SqlClient,
+  tables: ReadonlyArray<ThreadTable>,
+) {
+  const path = yield* Path.Path;
+  const databases = yield* sql<{ readonly name: string; readonly file: string }>`
+    PRAGMA database_list`;
+  const file = databases.find((database) => database.name === "main")?.file;
+  if (!file) return;
+  const digests = new Set<string>();
+  for (const table of tables) {
+    if (
+      table.table !== "orchestration_events" &&
+      table.table !== "orchestration_v2_projection_turn_items"
+    ) {
+      continue;
+    }
+    const rows = yield* sql.unsafe<{ readonly sha256: unknown }>(
+      `SELECT DISTINCT CASE WHEN json_valid(payload_json)
+         THEN json_extract(payload_json, '$.outputRef.sha256') END AS sha256
+       FROM main.${quote(table.table)}
+       WHERE (${rowFilter(table)}) AND instr(payload_json, '"outputRef"') > 0`,
+    );
+    for (const { sha256 } of rows) if (typeof sha256 === "string") digests.add(sha256);
+  }
+  yield* Effect.tryPromise({
+    try: () => pinBlobs(path.join(path.dirname(file), "blobs", "tool-output"), digests),
+    catch: (cause) => new DatabaseArchiveError({ path: file, reason: String(cause) }),
+  });
+});
+
 /**
  * Offline only: the caller holds the exclusive lock. Dry run reports; `apply` copies the selected
  * threads into a temporary archive, verifies it, links it into place without overwriting, and only
@@ -448,6 +481,13 @@ export const run = Effect.fn("DatabaseArchive.run")(function* (
     if (!(yield* fs.exists(directory))) return yield* fail(`Directory ${directory} does not exist.`);
     const staging = `${options.archivePath}.partial-${process.pid}-${options.nowMillis}`;
     if (yield* fs.exists(staging)) return yield* fail("A staging file already exists.");
+    // Before anything moves; a marker left by a failed run only keeps a file.
+    yield* pinArchivedBlobs(
+      sql,
+      counts.map(({ table }) => table),
+    ).pipe(
+      Effect.mapError((cause) => fail(`Could not pin archived tool output: ${String(cause)}`)),
+    );
 
     const removeStaging = fs.remove(staging, { force: true }).pipe(Effect.ignore);
     const published = yield* Effect.gen(function* () {
