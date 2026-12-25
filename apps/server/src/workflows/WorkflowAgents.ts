@@ -8,6 +8,7 @@ import { isWindowsDrivePath } from "@t3tools/shared/path";
 import * as Context from "effect/Context";
 import type * as Duration from "effect/Duration";
 import type * as Effect from "effect/Effect";
+import type * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import type { IssueAddress } from "./WorkflowForge.ts";
@@ -101,6 +102,15 @@ export class WorkflowAgents extends Context.Service<
       /** How a new thread starts. Refused with `thread`, which keeps how it started. */
       readonly launch?: AgentLaunch | undefined;
     }) => Effect.Effect<AgentTurn, WorkflowAgentError>;
+    /**
+     * The turn a `start` under `key` already made on a new thread here, for a step that stopped
+     * before recording it. None when this server has no such thread. A `final` failure means it
+     * has one that cannot be matched to the step's turn; any other failure may pass on a retry.
+     */
+    readonly started?: (input: {
+      readonly key: string;
+      readonly origin: { readonly runId: string; readonly step: string };
+    }) => Effect.Effect<Option.Option<AgentTurn>, WorkflowAgentError>;
     /**
      * Wait for the turn to end and return what it produced. With `quiet`, a turn that ended
      * without the output it owes is waited past: its agent may be waiting to be woken, and

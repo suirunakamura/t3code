@@ -416,6 +416,8 @@ export class WorkflowStore extends Context.Service<
       except: string,
       stopped: ReadonlyArray<RunningThread>,
       closeAgentSteps: boolean,
+      /** Agent steps whose turn could not be looked up: they stay running for a later pass. */
+      unresolved?: ReadonlyArray<string>,
     ) => Effect.Effect<void>;
     /** Whether cleanup can start after giving recorded turns a chance to stop. */
     readonly cancelStopReady: (runId: string) => Effect.Effect<boolean>;
@@ -442,7 +444,11 @@ export class WorkflowStore extends Context.Service<
       threadId: string,
       environment: string | null,
       turnId: string,
+      /** Write only to a running step with no thread yet. */
+      onlyUnrecorded?: boolean,
     ) => Effect.Effect<void>;
+    /** Agent steps still running in this run with no thread recorded. */
+    readonly unrecordedAgentSteps: (runId: string) => Effect.Effect<ReadonlyArray<string>>;
     /** The threads of agent steps still running in this run, with each step's own turn. */
     readonly runningThreads: (runId: string) => Effect.Effect<ReadonlyArray<RunningThread>>;
     readonly waitAt: (address: SignalAddress) => Effect.Effect<WaitRow | undefined>;
@@ -1516,7 +1522,7 @@ export const make = Effect.gen(function* () {
       return result === "preview" ? yield* cacheResultPreviews(rows) : rows;
     }),
     stepsCancelled: Effect.fn("WorkflowStore.stepsCancelled")(
-      function* (runId, except, stopped, closeAgentSteps) {
+      function* (runId, except, stopped, closeAgentSteps, unresolved = []) {
         const at = yield* now;
         const targets = jsonText(
           stopped.map(({ name, turn }) => [
@@ -1535,6 +1541,7 @@ export const make = Effect.gen(function* () {
                   detail = CASE WHEN result_json IS NOT NULL THEN NULL ELSE 'cancelled' END,
                   ended_at = ${at}
               WHERE run_id = ${runId} AND status = 'running' AND name != ${except}
+                AND name NOT IN (SELECT value FROM json_each(${jsonText([...unresolved])}))
                 AND (
                   (thread_id IS NULL AND (kind != 'agent' OR ${Number(closeAgentSteps)} = 1))
                   OR (${Number(closeAgentSteps)} = 1 AND EXISTS (
@@ -1559,7 +1566,8 @@ export const make = Effect.gen(function* () {
                   run?.detail ?? "Workflow run cancelled.",
                 );
               }
-              if (closeAgentSteps) {
+              // The mark lets cleanup start, which a turn not yet looked up must hold back.
+              if (closeAgentSteps && unresolved.length === 0) {
                 yield* sql`
                 INSERT INTO workflow_marks (run_id, name, count)
                 SELECT ${runId}, ${CANCEL_STOP_PASS}, 1 WHERE EXISTS (
@@ -1620,17 +1628,25 @@ export const make = Effect.gen(function* () {
       WHERE w.signalled_at IS NULL AND c.ended_at IS NOT NULL
     `.pipe(NodeSqliteClient.readOnly, Effect.orDie),
     stepThread: Effect.fn("WorkflowStore.stepThread")(
-      function* (runId, name, threadId, environment, turnId) {
+      function* (runId, name, threadId, environment, turnId, onlyUnrecorded = false) {
         yield* write(
           runId,
           sql`
           UPDATE workflow_steps
           SET thread_id = ${threadId}, environment_id = ${environment}, turn_id = ${turnId}
           WHERE run_id = ${runId} AND name = ${name}
+            AND (${onlyUnrecorded ? 1 : 0} = 0 OR (thread_id IS NULL AND status = 'running'))
         `,
         );
       },
     ),
+    unrecordedAgentSteps: Effect.fn("WorkflowStore.unrecordedAgentSteps")(function* (runId) {
+      const rows = yield* sql<{ name: string }>`
+        SELECT name FROM workflow_steps
+        WHERE run_id = ${runId} AND kind = 'agent' AND status = 'running' AND thread_id IS NULL
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
+      return rows.map((row) => row.name);
+    }),
     runningThreads: Effect.fn("WorkflowStore.runningThreads")(function* (runId) {
       const rows = yield* sql<{
         name: string;

@@ -157,6 +157,9 @@ export const TurnEnd = Schema.Union([
 ]);
 export type TurnEnd = typeof TurnEnd.Type;
 
+/** What names a step's turn to `WorkflowAgents`. Its first turn's `key` is `0`. */
+export const turnKey = (runId: string, step: string, key: string) => `${runId}/${step}/${key}`;
+
 /** The turn's result, or its thread stopped when the step's time is up. */
 export const settleTurn = Effect.fn("workflow.agent.settle")(function* ({
   agent: watch,
@@ -293,7 +296,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
   const start = (key: string, prompt: string, thread: AgentThread | undefined) =>
     agents
       .start({
-        key: `${run.runId}/${name}/${key}`,
+        key: turnKey(run.runId, name, key),
         origin: { runId: run.runId, workflow: run.workflow, step: name },
         title: options.title ?? `${run.workflow}: ${name}`,
         // Only the step's own `thread` is refused them; a correction on the thread it made is not.
