@@ -423,6 +423,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         OR json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL)`;
       return sql`(
         candidate.effect_type != 'provider-turn.start'
+        -- Restart recovery re-sends work that was already admitted; holding it would stall restarts.
+        OR candidate.effect_id LIKE 'effect:restart-%'
         OR NOT EXISTS (
           SELECT 1 FROM orchestration_v2_projection_runs r
           JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
@@ -436,6 +438,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         OR (
           SELECT COUNT(*) FROM orchestration_v2_projection_runs r
           JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+          JOIN orchestration_v2_projection_messages m
+            ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
           -- The first term repeats the partial index predicate so SQLite uses that index.
           WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
             AND (
@@ -446,19 +450,25 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 WHERE claimed.status = 'running' AND claimed.effect_type = 'provider-turn.start'
               ))
             )
+            AND json_extract(m.payload_json, '$.createdBy') != 'user'
             AND ${delegatedThread}
         ) < ${runCap.max}
         OR NOT EXISTS (
           SELECT 1 FROM orchestration_v2_effect_outbox recent
           JOIN orchestration_v2_projection_threads t ON t.thread_id = recent.thread_id
+          JOIN orchestration_v2_projection_runs r
+            ON r.run_id = json_extract(recent.payload_json, '$.runId')
+          JOIN orchestration_v2_projection_messages m
+            ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
           WHERE recent.effect_type = 'provider-turn.start'
+            -- A start that was claimed and then retried or failed still used up the window.
+            AND recent.attempt_count > 0
             AND (
-              (recent.status = 'running' AND recent.updated_at > ${cutoff})
+              (recent.status IN ('running', 'pending', 'failed') AND recent.updated_at > ${cutoff})
               -- The IN list repeats the prune index predicate so SQLite uses that index.
-              OR (recent.status IN ('succeeded', 'cancelled')
-                AND recent.status = 'succeeded'
-                AND recent.completed_at > ${cutoff})
+              OR (recent.status IN ('succeeded', 'cancelled') AND recent.completed_at > ${cutoff})
             )
+            AND json_extract(m.payload_json, '$.createdBy') != 'user'
             AND ${delegatedThread}
         )
       )`;
