@@ -43,37 +43,61 @@ function utf8Head(bytes: Buffer, maxBytes: number): string {
 /** Blob names are SHA-256 digests; anything else must never become a path. */
 const BLOB_NAME = /^[a-f0-9]{64}$/;
 
-/** Only a regular file of the expected size is opened, so a FIFO or a huge file cannot stall a read. */
-function isBlobFile(path: string, byteLength: number): boolean {
-  const stats = NodeFS.lstatSync(path);
-  return stats.isFile() && stats.size === byteLength;
-}
+// NOFOLLOW refuses a symlink and NONBLOCK keeps a FIFO from stalling the open. A platform
+// without one of them leaves it undefined, which ORs in as 0.
+const BLOB_OPEN_FLAGS =
+  NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
 
+/**
+ * The bytes of a regular file of the expected size. The checks and the read use one descriptor,
+ * so a file swapped in between cannot pass, and at most one byte past the size is read.
+ */
 function readIfPresent(path: string, byteLength: number): Buffer | undefined {
   try {
-    return isBlobFile(path, byteLength) ? NodeFS.readFileSync(path) : undefined;
+    const file = NodeFS.openSync(path, BLOB_OPEN_FLAGS);
+    try {
+      const stats = NodeFS.fstatSync(file);
+      if (!stats.isFile() || stats.size !== byteLength) return undefined;
+      const bytes = Buffer.allocUnsafe(byteLength + 1);
+      let total = 0;
+      while (total < bytes.length) {
+        const read = NodeFS.readSync(file, bytes, total, bytes.length - total, null);
+        if (read === 0) break;
+        total += read;
+      }
+      return total === byteLength ? bytes.subarray(0, total) : undefined;
+    } finally {
+      NodeFS.closeSync(file);
+    }
   } catch {
     return undefined;
   }
 }
 
-/** Whether the file still hashes to its name, read in chunks so its size costs no memory. */
-function hasIntactBlob(path: string, sha256: string, byteLength: number): boolean {
+/**
+ * Whether the file still hashes to its name. Read asynchronously in chunks, so a large blob costs
+ * no memory and does not hold the event loop.
+ */
+async function hasIntactBlob(path: string, sha256: string, byteLength: number): Promise<boolean> {
   try {
-    if (!isBlobFile(path, byteLength)) return false;
-    const hash = NodeCrypto.createHash("sha256");
-    const chunk = Buffer.allocUnsafe(64 * 1024);
-    const file = NodeFS.openSync(path, "r");
+    const file = await NodeFS.promises.open(path, BLOB_OPEN_FLAGS);
     try {
-      let read = NodeFS.readSync(file, chunk);
-      while (read > 0) {
-        hash.update(chunk.subarray(0, read));
-        read = NodeFS.readSync(file, chunk);
+      const stats = await file.stat();
+      if (!stats.isFile() || stats.size !== byteLength) return false;
+      const hash = NodeCrypto.createHash("sha256");
+      const chunk = Buffer.allocUnsafe(64 * 1024);
+      let total = 0;
+      while (total <= byteLength) {
+        const length = Math.min(chunk.length, byteLength + 1 - total);
+        const { bytesRead } = await file.read(chunk, 0, length, null);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+        hash.update(chunk.subarray(0, bytesRead));
       }
+      return total === byteLength && hash.digest("hex") === sha256;
     } finally {
-      NodeFS.closeSync(file);
+      await file.close();
     }
-    return hash.digest("hex") === sha256;
   } catch {
     return false;
   }
@@ -158,9 +182,11 @@ export const makeToolOutputSpill = Effect.gen(function* () {
       : NodePath.join(directory, sha256);
 
   /** Whether restoring this reference would yield the full output. */
-  const canRestore = (sha256: string, byteLength: number): boolean => {
+  const canRestore = (sha256: string, byteLength: number): Effect.Effect<boolean> => {
     const path = blobPath(sha256);
-    return path !== undefined && hasIntactBlob(path, sha256, byteLength);
+    return path === undefined
+      ? Effect.succeed(false)
+      : Effect.promise(() => hasIntactBlob(path, sha256, byteLength));
   };
 
   /** The full output again, or the preview with a marker when its file cannot be trusted. */

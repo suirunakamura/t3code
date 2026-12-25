@@ -8989,19 +8989,22 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
         ) > ${limit}
         GROUP BY 1, 2
       `.pipe(
-        Effect.map((rows) => {
-          // A spilled output counts by its file's size only while that file can be restored;
-          // otherwise by the stored preview, so a missing file never rejects the export.
-          let floor = rows.reduce((sum, row) => sum + row.bytes, 0);
-          for (const row of rows) {
-            if (floor > limit) break;
-            if (row.sha256 === null || row.byteLength === null) continue;
-            if (toolOutput.canRestore(row.sha256, row.byteLength)) {
-              floor += row.byteLength * row.items - row.bytes;
+        // The query has finished here, so hashing the files holds no SQLite connection.
+        Effect.flatMap((rows) =>
+          Effect.gen(function* () {
+            // A spilled output counts by its file's size only while that file can be restored;
+            // otherwise by the stored preview, so a missing file never rejects the export.
+            let floor = rows.reduce((sum, row) => sum + row.bytes, 0);
+            for (const row of rows) {
+              if (floor > limit) break;
+              if (row.sha256 === null || row.byteLength === null) continue;
+              if (yield* toolOutput.canRestore(row.sha256, row.byteLength)) {
+                floor += row.byteLength * row.items - row.bytes;
+              }
             }
-          }
-          return floor;
-        }),
+            return floor;
+          }),
+        ),
         Effect.mapError(controlReadError(threadId)),
       );
     const getRunCount: ProjectionStoreV2Shape["getRunCount"] = (threadId) =>
