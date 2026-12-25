@@ -62,6 +62,9 @@ const DEFAULT_BACKEND_OUTPUT_DRAIN_TIMEOUT = Duration.seconds(5);
 const BACKEND_READINESS_PATH = "/.well-known/t3/environment";
 // Three restarts without readiness is about 2 s of backoff: past a blip, early enough to help.
 const STARTUP_FAILURE_RESTART_ATTEMPTS = 3;
+// A server that was just quit can keep the home locked for a minute while it shuts down. Retry
+// for about 85 seconds (500ms doubling to the 10s cap) before telling the user it is unavailable.
+const STATE_DIR_OWNED_RESTART_ATTEMPTS = 12;
 const STARTUP_FAILURE_OUTPUT_CHARS = 4_000;
 const { logWarning: logBackendProcessWarning } =
   DesktopObservability.makeComponentLogger("desktop-backend-process");
@@ -1058,12 +1061,14 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
                 }
 
                 if (isCurrentRun && nextState.desiredRunning) {
-                  if ((stateDirOwned || incompatibleDatabase) && !stopRequested) {
+                  const ownerStillHeld =
+                    stateDirOwned && nextState.restartAttempt >= STATE_DIR_OWNED_RESTART_ATTEMPTS;
+                  if ((ownerStillHeld || incompatibleDatabase) && !stopRequested) {
                     yield* SubscriptionRef.update(state, (latest) => ({
                       ...latest,
                       desiredRunning: false,
                     }));
-                    if (stateDirOwned) {
+                    if (ownerStillHeld) {
                       yield* (spec.onStateDirOwned?.(config.value) ?? Effect.void).pipe(
                         Effect.ignore,
                       );
@@ -1242,7 +1247,9 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
         });
         // Retrying cannot fix a policy refusal, so say so at once; retries still pick up a fix.
         const managedPolicy = exitCode === SERVER_EXIT_CODE_MANAGED_POLICY;
-        if (managedPolicy || attempt >= STARTUP_FAILURE_RESTART_ATTEMPTS) {
+        // Waiting for the previous server to let go of the home is not a startup failure yet.
+        const waitingForOwner = exitCode === SERVER_EXIT_CODE_STATE_DIR_OWNED;
+        if (managedPolicy || (!waitingForOwner && attempt >= STARTUP_FAILURE_RESTART_ATTEMPTS)) {
           yield* reportStartupFailure(
             `The server could not start (${reason}).`,
             managedPolicy ? "managed-policy" : "generic",
