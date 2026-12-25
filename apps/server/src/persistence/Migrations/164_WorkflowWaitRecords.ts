@@ -16,9 +16,16 @@ export default Effect.gen(function* () {
         r.run_id, r.workflow, r.status, r.detail, r.owner, r.held, r.updated_at,
         w.name AS wait_name, w.deadline AS wait_deadline, w.watch_json,
         w.key AS wait_key, w.opened_at,
-        (
-          SELECT p.pool FROM workflow_pool_places p
-          WHERE p.run_id = r.run_id AND p.name = w.name AND p.state = 'queued'
+        COALESCE(
+          (
+            SELECT p.pool FROM workflow_pool_places p
+            WHERE p.run_id = r.run_id AND p.name = w.name AND p.state = 'queued'
+          ),
+          -- A resumed run asking for its place again opens no wait, and does not hold it yet.
+          CASE WHEN w.name IS NULL THEN (
+            SELECT p.pool FROM workflow_pool_places p
+            WHERE p.run_id = r.run_id AND p.state = 'returning' ORDER BY p.seq LIMIT 1
+          ) END
         ) AS queued_pool,
         CASE WHEN r.status = 'waiting' AND w.name IS NULL THEN (
           SELECT MIN(s.detail) FROM workflow_steps s
@@ -60,7 +67,7 @@ export default Effect.gen(function* () {
       CASE
         WHEN wait_deadline IS NOT NULL THEN
           json_object('kind', 'wall', 'at', wait_deadline)
-        WHEN sleep_until IS NOT NULL THEN
+        WHEN sleep_until IS NOT NULL AND queued_pool IS NULL THEN
           json_object('kind', 'wall', 'at', sleep_until)
         WHEN status = 'waiting' AND json_extract(watch_json, '$.agent.timeoutMs') IS NOT NULL THEN
           json_object(
@@ -88,7 +95,7 @@ export default Effect.gen(function* () {
         'pool', json((
           SELECT json_group_array(json_object('pool', p.pool, 'name', p.name, 'state', p.state))
           FROM workflow_pool_places p
-          WHERE p.run_id = live.run_id AND p.state IN ('held', 'back', 'returning')
+          WHERE p.run_id = live.run_id AND p.state IN ('held', 'back')
         )),
         'turn', json_extract(watch_json, '$.agent.turn'),
         'worktree', 'unknown',
