@@ -1,6 +1,7 @@
-// Opt-in: T3_SQLITE_OUTPUT_SPILL_THRESHOLD_BYTES moves large output of ended commands out of
-// SQLite into <stateDir>/blobs/tool-output/<sha256>. Unset or invalid, writes are unchanged.
-// Restoring works without the variable, so turning it off again loses nothing.
+// Large output of ended commands moves out of SQLite into <stateDir>/blobs/tool-output/<sha256>.
+// On by default above 64 KiB; T3_SQLITE_OUTPUT_SPILL_THRESHOLD_BYTES changes the size, and 0, off
+// or any invalid value leaves writes unchanged. Restoring works without it, so turning it off
+// again loses nothing. Blobs nothing references are removed by project maintenance.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -11,6 +12,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import { commandIndicatesFailure, toolOutputImages } from "@t3tools/shared/toolOutput";
+import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -21,6 +23,11 @@ import { ServerConfig } from "../config.ts";
 export const SPILL_THRESHOLD_ENV = "T3_SQLITE_OUTPUT_SPILL_THRESHOLD_BYTES";
 export const SPILL_PREVIEW_ENV = "T3_SQLITE_OUTPUT_SPILL_PREVIEW_BYTES";
 const MIN_THRESHOLD_BYTES = 4096;
+const DEFAULT_THRESHOLD_BYTES = 64 * 1024;
+/** An unreferenced blob younger than this may belong to a write that has not committed yet. */
+export const ORPHAN_BLOB_MIN_AGE_MS = 60 * 60 * 1000;
+/** Suffix of the marker that keeps a blob whose rows moved to an archive database. */
+const PIN_SUFFIX = ".archived";
 const DEFAULT_PREVIEW_BYTES = 4096;
 
 export const SPILLED_OUTPUT_UNAVAILABLE_MARKER =
@@ -31,6 +38,14 @@ const byteSetting = (name: string) =>
     const bytes = Number((yield* Config.String(name).pipe(Config.withDefault(""))).trim());
     return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : undefined;
   }).pipe(Effect.orElseSucceed(() => undefined));
+
+/** Unset or blank means the default; anything that is not a usable size turns spilling off. */
+const thresholdSetting = Effect.gen(function* () {
+  const value = (yield* Config.String(SPILL_THRESHOLD_ENV).pipe(Config.withDefault(""))).trim();
+  if (value === "") return DEFAULT_THRESHOLD_BYTES;
+  const bytes = Number(value);
+  return Number.isSafeInteger(bytes) && bytes >= MIN_THRESHOLD_BYTES ? bytes : undefined;
+}).pipe(Effect.orElseSucceed(() => undefined));
 
 const sha256Of = (bytes: Buffer) => NodeCrypto.createHash("sha256").update(bytes).digest("hex");
 
@@ -117,11 +132,16 @@ const inFlightWrites = new Map<string, Promise<boolean>>();
  * Durable before it resolves true: the row that drops the full text is written afterwards. Never
  * rejects. Call it before the writing transaction opens, never inside it.
  */
-function writeBlob(directory: string, sha256: string, bytes: Buffer): Promise<boolean> {
+function writeBlob(
+  directory: string,
+  sha256: string,
+  bytes: Buffer,
+  nowMs: number,
+): Promise<boolean> {
   const target = NodePath.join(directory, sha256);
   const pending = inFlightWrites.get(target);
   if (pending !== undefined) return pending;
-  const write = storeBlob(directory, target, sha256, bytes).finally(() => {
+  const write = storeBlob(directory, target, sha256, bytes, nowMs).finally(() => {
     inFlightWrites.delete(target);
   });
   inFlightWrites.set(target, write);
@@ -133,13 +153,18 @@ async function storeBlob(
   target: string,
   sha256: string,
   bytes: Buffer,
+  nowMs: number,
 ): Promise<boolean> {
   if ((await readIntactBlob(target, sha256, bytes.length, 0)) !== undefined) {
     // The file may come from a rename that was never synced, such as one cut short by a restart.
-    return syncBlobDirectories(directory).then(
-      () => true,
-      () => false,
-    );
+    // It may also be an old orphan, so refresh its age until the referencing row commits.
+    return NodeFS.promises
+      .utimes(target, nowMs / 1000, nowMs / 1000)
+      .then(() => syncBlobDirectories(directory))
+      .then(
+        () => true,
+        () => false,
+      );
   }
   const temporary = `${target}.${NodeCrypto.randomUUID()}.tmp`;
   try {
@@ -161,6 +186,78 @@ async function storeBlob(
   }
 }
 
+/** Removes one blob still older than the cutoff. Never rejects. */
+async function removeStaleBlob(target: string, cutoffMs: number): Promise<boolean> {
+  if (inFlightWrites.has(target)) return false;
+  const removal = (async () => {
+    const stats = await NodeFS.promises.lstat(target);
+    if (!stats.isFile() || stats.mtimeMs > cutoffMs) return false;
+    await NodeFS.promises.unlink(target);
+    return true;
+  })().catch(() => false);
+  // A write of the same blob arriving meanwhile is told it is not durable and stays inline.
+  inFlightWrites.set(
+    target,
+    removal.then(() => false),
+  );
+  try {
+    return await removal;
+  } finally {
+    inFlightWrites.delete(target);
+  }
+}
+
+/** Unpinned blob files old enough to remove. Symlinks, directories and temporary files are left. */
+async function listStaleBlobs(directory: string, cutoffMs: number): Promise<Set<string>> {
+  const entries = await NodeFS.promises.readdir(directory, { withFileTypes: true }).catch(() => []);
+  const names = new Set(entries.map((entry) => entry.name));
+  const stale = new Set<string>();
+  for (const entry of entries) {
+    if (!entry.isFile() || !BLOB_NAME.test(entry.name)) continue;
+    if (names.has(`${entry.name}${PIN_SUFFIX}`)) continue;
+    const stats = await NodeFS.promises
+      .lstat(NodePath.join(directory, entry.name))
+      .catch(() => undefined);
+    if (stats !== undefined && stats.mtimeMs <= cutoffMs) stale.add(entry.name);
+  }
+  return stale;
+}
+
+/**
+ * Deletes blobs that are at least ORPHAN_BLOB_MIN_AGE_MS old and that `readReferenced` does not
+ * report. Run it outside SQLite transactions. Returns how many were removed.
+ */
+export const removeOrphanBlobs = Effect.fn("toolOutputSpill.removeOrphanBlobs")(function* <E, R>(
+  directory: string,
+  readReferenced: (candidates: ReadonlySet<string>) => Effect.Effect<ReadonlySet<string>, E, R>,
+) {
+  const cutoffMs = (yield* Clock.currentTimeMillis) - ORPHAN_BLOB_MIN_AGE_MS;
+  const candidates = yield* Effect.promise(() => listStaleBlobs(directory, cutoffMs));
+  if (candidates.size === 0) return 0;
+  const referenced = yield* readReferenced(candidates);
+  let removed = 0;
+  for (const sha256 of candidates) {
+    if (referenced.has(sha256)) continue;
+    const path = NodePath.join(directory, sha256);
+    if (yield* Effect.promise(() => removeStaleBlob(path, cutoffMs))) removed += 1;
+  }
+  return removed;
+});
+
+/** Marks blobs that orphan removal must keep, durably. Rejects if a marker cannot be written. */
+export async function pinBlobs(directory: string, digests: Iterable<string>): Promise<void> {
+  const names = [...digests].filter((sha256) => BLOB_NAME.test(sha256));
+  if (names.length === 0) return;
+  await NodeFS.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+  for (const sha256 of names) {
+    await NodeFS.promises.writeFile(NodePath.join(directory, `${sha256}${PIN_SUFFIX}`), "", {
+      flag: "a",
+      mode: 0o600,
+    });
+  }
+  await syncBlobDirectories(directory);
+}
+
 /**
  * Paths of the blobs found durable for the write that provides it. Preparing returns the set and the
  * writer provides it to its stores, so it is collected with that write and nothing accumulates.
@@ -173,9 +270,7 @@ export const PreparedToolOutput = Context.Reference<ReadonlySet<string>>(
 export const makeToolOutputSpill = Effect.gen(function* () {
   const config = yield* Effect.serviceOption(ServerConfig);
   const directory = Option.getOrUndefined(config)?.toolOutputBlobsDir;
-  const configured = yield* byteSetting(SPILL_THRESHOLD_ENV);
-  const threshold =
-    configured !== undefined && configured >= MIN_THRESHOLD_BYTES ? configured : undefined;
+  const threshold = yield* thresholdSetting;
   const previewBytes = (yield* byteSetting(SPILL_PREVIEW_ENV)) ?? DEFAULT_PREVIEW_BYTES;
 
   /** The bytes an item would move out of SQLite, if it can be moved safely. */
@@ -202,9 +297,13 @@ export const makeToolOutputSpill = Effect.gen(function* () {
     Effect.suspend(() => {
       const blob = spillable(item);
       if (blob === undefined) return Effect.void;
-      return Effect.promise(async () => {
-        if (await writeBlob(blob.directory, blob.sha256, blob.bytes)) prepared.add(blob.path);
-      });
+      return Effect.flatMap(Clock.currentTimeMillis, (nowMs) =>
+        Effect.promise(async () => {
+          if (await writeBlob(blob.directory, blob.sha256, blob.bytes, nowMs)) {
+            prepared.add(blob.path);
+          }
+        }),
+      );
     });
 
   /** Writes or verifies the item's blob. Run this before the transaction that stores the item. */

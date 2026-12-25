@@ -5,16 +5,19 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 import type * as Statement from "effect/sql/Statement";
 
+import { ServerConfig } from "../config.ts";
 import {
   EVENT_LOG_PRUNE_MARK,
   EVENT_LOG_PRUNED_THROUGH,
 } from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { removeOrphanBlobs } from "./toolOutputSpill.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
   "ProjectionMaintenanceError",
@@ -71,7 +74,9 @@ export class ProjectionMaintenanceV2 extends Context.Service<
 const RETAINED_EVENT_HISTORY = Duration.days(1);
 // Keep recent tool outputs for 7 days; older terminal payloads are stripped to bound DB growth.
 const DEFAULT_TOOL_OUTPUT_RETENTION_DAYS = 7;
-// Only used once early truncation is switched on.
+// Large outputs expire after this long instead, unless early truncation is turned off.
+const DEFAULT_LARGE_OUTPUT_RETENTION_MINUTES = 60;
+const EARLY_TRUNCATION_OFF = new Set(["0", "off", "false", "disabled"]);
 const DEFAULT_LARGE_OUTPUT_THRESHOLD_BYTES = 64 * 1024;
 const MIN_LARGE_OUTPUT_THRESHOLD_BYTES = 1024;
 const MAX_TOOL_OUTPUT_RETENTION_DAYS = 36_500;
@@ -133,12 +138,16 @@ const readInteger = (name: string, min: number, max: number) => {
 
 const readToolOutputRetention = () => {
   const days = readInteger("T3_SQLITE_TURN_ITEM_RETENTION_DAYS", 1, MAX_TOOL_OUTPUT_RETENTION_DAYS);
-  // Early truncation is off unless minutes are given, so "off" and negatives need no case.
-  const minutes = readInteger(
-    "T3_SQLITE_LARGE_OUTPUT_RETENTION_MINUTES",
-    0,
-    MAX_TOOL_OUTPUT_RETENTION_DAYS * 24 * 60,
-  );
+  // Early truncation is on unless explicitly turned off; any other unusable value means default.
+  const minutes = EARLY_TRUNCATION_OFF.has(
+    process.env.T3_SQLITE_LARGE_OUTPUT_RETENTION_MINUTES?.trim().toLowerCase() ?? "",
+  )
+    ? undefined
+    : (readInteger(
+        "T3_SQLITE_LARGE_OUTPUT_RETENTION_MINUTES",
+        1,
+        MAX_TOOL_OUTPUT_RETENTION_DAYS * 24 * 60,
+      ) ?? DEFAULT_LARGE_OUTPUT_RETENTION_MINUTES);
   // The default applies only when the threshold is unset. A bad value turns early truncation off.
   const thresholdBytes =
     process.env.T3_SQLITE_LARGE_OUTPUT_THRESHOLD_BYTES === undefined
@@ -168,6 +177,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const toolOutputRetention = readToolOutputRetention();
+    // Absent in offline maintenance, which therefore leaves blob files alone.
+    const toolOutputBlobsDir = Option.getOrUndefined(
+      yield* Effect.serviceOption(ServerConfig),
+    )?.toolOutputBlobsDir;
 
     const writeMetadata = (name: string, sequence: number, at: DateTime.Utc) => sql`
       INSERT INTO orchestration_v2_projection_metadata (
@@ -1119,6 +1132,53 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       return { truncatedTurnItemCount, truncatedEventCount };
     });
 
+    // Which of these blobs a turn item or event still points at. Read in windows off the writer.
+    const readReferencedBlobs = Effect.fnUntraced(function* (
+      candidates: ReadonlySet<string>,
+      betweenPages: Effect.Effect<void>,
+    ) {
+      const referenced = new Set<string>();
+      const collect = (rows: ReadonlyArray<{ readonly sha256: unknown }>) => {
+        for (const { sha256 } of rows) {
+          if (typeof sha256 === "string" && candidates.has(sha256)) referenced.add(sha256);
+        }
+      };
+      const bounds = yield* sql<{ readonly row_id: number; readonly sequence: number }>`
+        SELECT
+          COALESCE((SELECT MAX(rowid) FROM orchestration_v2_projection_turn_items), 0) AS row_id,
+          COALESCE((SELECT MAX(sequence) FROM orchestration_events), 0) AS sequence
+      `.pipe(NodeSqliteClient.readOnly);
+      const maxRowid = bounds[0]?.row_id ?? 0;
+      for (let cursor = 0; cursor < maxRowid; cursor += REFERENCE_SCAN_WINDOW) {
+        collect(
+          yield* sql<{ readonly sha256: unknown }>`
+            SELECT json_extract(payload_json, '$.outputRef.sha256') AS sha256
+            FROM orchestration_v2_projection_turn_items NOT INDEXED
+            WHERE rowid > ${cursor}
+              AND rowid <= ${cursor + REFERENCE_SCAN_WINDOW}
+              AND instr(payload_json, '"outputRef"') > 0
+              AND json_valid(payload_json)
+          `.pipe(NodeSqliteClient.readOnly),
+        );
+        yield* betweenPages;
+      }
+      const head = bounds[0]?.sequence ?? 0;
+      for (let cursor = 0; cursor < head; cursor += REFERENCE_SCAN_WINDOW) {
+        collect(
+          yield* sql<{ readonly sha256: unknown }>`
+            SELECT json_extract(payload_json, '$.outputRef.sha256') AS sha256
+            FROM orchestration_events
+            WHERE sequence > ${cursor}
+              AND sequence <= ${cursor + REFERENCE_SCAN_WINDOW}
+              AND instr(payload_json, '"outputRef"') > 0
+              AND json_valid(payload_json)
+          `.pipe(NodeSqliteClient.readOnly),
+        );
+        yield* betweenPages;
+      }
+      return referenced;
+    });
+
     // A pass prunes through the mark the previous pass left once that mark is a day old, so
     // at least RETAINED_EVENT_HISTORY of events always remains. Receipts stay for idempotency.
     const pruneEventStore = Effect.fn("ProjectionMaintenance.pruneEventStore")(
@@ -1220,6 +1280,17 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             now,
           },
         );
+
+        // After truncation, which is what drops most references. A failure waits for the next pass.
+        if (toolOutputBlobsDir !== undefined) {
+          yield* removeOrphanBlobs(toolOutputBlobsDir, (candidates) =>
+            readReferencedBlobs(candidates, offline ? Effect.void : betweenPages),
+          ).pipe(
+            Effect.catch((cause) =>
+              Effect.logWarning("Orphan tool output cleanup failed", { cause }),
+            ),
+          );
+        }
 
         const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
         const pageSizeRows = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
