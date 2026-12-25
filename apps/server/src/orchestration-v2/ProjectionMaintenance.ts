@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
+import type * as Statement from "effect/sql/Statement";
 
 import {
   EVENT_LOG_PRUNE_MARK,
@@ -69,7 +70,11 @@ export class ProjectionMaintenanceV2 extends Context.Service<
 // Reconnect replay and command-id retries read this tail; older cursors resync from a snapshot.
 const RETAINED_EVENT_HISTORY = Duration.days(1);
 // Keep recent tool outputs for 7 days; older terminal payloads are stripped to bound DB growth.
-const RETAINED_TOOL_OUTPUT_HISTORY = Duration.days(7);
+const DEFAULT_TOOL_OUTPUT_RETENTION_DAYS = 7;
+// Only used once early truncation is switched on.
+const DEFAULT_LARGE_OUTPUT_THRESHOLD_BYTES = 64 * 1024;
+const MIN_LARGE_OUTPUT_THRESHOLD_BYTES = 1024;
+const MAX_TOOL_OUTPUT_RETENTION_DAYS = 36_500;
 // Small pages bound work on the reader worker and synchronous fallback. 200 rows is still a
 // short write transaction (well under busy_timeout) and quarters the per-page overhead.
 const PAGE_SIZE = 200;
@@ -81,6 +86,8 @@ const TRUNCATE_SCAN_WINDOW = 1000;
 const TRUNCATE_TURN_ITEM_WINDOWS_PER_PASS = 100;
 // Events through this sequence hold no tool output that can still expire.
 const TOOL_OUTPUT_EVENTS_THROUGH = "tool-output-events-through";
+// The same for the early pass over large outputs, which runs ahead of the cursor above.
+const LARGE_OUTPUT_EVENTS_THROUGH = "tool-output-large-events-through";
 // Rowid the next turn item truncation pass resumes after.
 const TOOL_OUTPUT_TURN_ITEMS_CURSOR = "tool-output-turn-items-cursor";
 // Last rowid of the cycle that cursor belongs to. Fixed until the cycle completes, so rows
@@ -116,6 +123,40 @@ export const DELETED_THREAD_CONTENT_TABLES = [
   "projection_thread_messages",
 ] as const;
 
+// Stripping output cannot be undone, so a value that does not parse or is out of range is ignored.
+const readInteger = (name: string, min: number, max: number) => {
+  const value = process.env[name]?.trim();
+  if (value === undefined || !/^(0|[1-9]\d*)$/.test(value)) return undefined;
+  const parsed = Number(value);
+  return parsed >= min && parsed <= max ? parsed : undefined;
+};
+
+const readToolOutputRetention = () => {
+  const days = readInteger("T3_SQLITE_TURN_ITEM_RETENTION_DAYS", 1, MAX_TOOL_OUTPUT_RETENTION_DAYS);
+  // Early truncation is off unless minutes are given, so "off" and negatives need no case.
+  const minutes = readInteger(
+    "T3_SQLITE_LARGE_OUTPUT_RETENTION_MINUTES",
+    0,
+    MAX_TOOL_OUTPUT_RETENTION_DAYS * 24 * 60,
+  );
+  // The default applies only when the threshold is unset. A bad value turns early truncation off.
+  const thresholdBytes =
+    process.env.T3_SQLITE_LARGE_OUTPUT_THRESHOLD_BYTES === undefined
+      ? DEFAULT_LARGE_OUTPUT_THRESHOLD_BYTES
+      : readInteger(
+          "T3_SQLITE_LARGE_OUTPUT_THRESHOLD_BYTES",
+          MIN_LARGE_OUTPUT_THRESHOLD_BYTES,
+          Number.MAX_SAFE_INTEGER,
+        );
+  return {
+    history: Duration.days(days ?? DEFAULT_TOOL_OUTPUT_RETENTION_DAYS),
+    large:
+      minutes === undefined || thresholdBytes === undefined
+        ? undefined
+        : { history: Duration.minutes(minutes), thresholdBytes },
+  };
+};
+
 type MetadataRow = {
   readonly projection_name: string;
   readonly last_sequence: number;
@@ -126,6 +167,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
   ProjectionMaintenanceV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const toolOutputRetention = readToolOutputRetention();
 
     const writeMetadata = (name: string, sequence: number, at: DateTime.Utc) => sql`
       INSERT INTO orchestration_v2_projection_metadata (
@@ -844,12 +886,105 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         ),
       );
 
+    const truncateStaleEventPayloads = Effect.fnUntraced(function* (options: {
+      readonly cursorName: string;
+      readonly after: number;
+      readonly cutoffIso: string;
+      readonly matching: Statement.Fragment;
+      readonly head: number;
+      readonly now: DateTime.Utc;
+      readonly betweenPages: Effect.Effect<void>;
+    }) {
+      let truncatedEventCount = 0;
+      let afterSequence = options.after;
+      while (afterSequence < options.head) {
+        let windowEnd = Math.min(afterSequence + TRUNCATE_SCAN_WINDOW, options.head);
+        // Stop before the first candidate still too new, so the stored cursor never passes a row
+        // that can still expire. An older-stamped row behind it waits until that one expires.
+        const fresh = yield* sql<{ readonly sequence: number | null }>`
+          SELECT MIN(sequence) AS sequence
+          FROM orchestration_events NOT INDEXED
+          WHERE sequence > ${afterSequence}
+            AND sequence <= ${windowEnd}
+            AND application_event_version = 2
+            AND aggregate_kind = 'thread'
+            AND event_type = 'turn-item.updated'
+            AND occurred_at >= ${options.cutoffIso}
+        `.pipe(NodeSqliteClient.readOnly);
+        const firstFresh = fresh[0]?.sequence ?? null;
+        if (firstFresh !== null) windowEnd = firstFresh - 1;
+        const rows = yield* sql<{ readonly sequence: number; readonly item_type: string }>`
+          SELECT sequence, json_extract(payload_json, '$.type') AS item_type
+          FROM orchestration_events NOT INDEXED
+          WHERE sequence > ${afterSequence}
+            AND sequence <= ${windowEnd}
+            AND application_event_version = 2
+            AND aggregate_kind = 'thread'
+            AND event_type = 'turn-item.updated'
+            AND occurred_at < ${options.cutoffIso}
+            AND json_valid(payload_json)
+            AND json_extract(payload_json, '$.type') IN ('command_execution', 'dynamic_tool', 'file_search', 'web_search')
+            AND json_extract(payload_json, '$.status') IN ('completed', 'failed', 'cancelled', 'interrupted')
+            AND (
+              (json_extract(payload_json, '$.type') IN ('command_execution', 'dynamic_tool') AND json_type(payload_json, '$.output') IS NOT NULL)
+              OR (json_extract(payload_json, '$.type') IN ('file_search', 'web_search') AND json_type(payload_json, '$.results') IS NOT NULL)
+            )
+            AND ${options.matching}
+          ORDER BY sequence
+          LIMIT ${TRUNCATE_BATCH_SIZE}
+        `.pipe(NodeSqliteClient.readOnly);
+        const outputSequences = rows
+          .filter(
+            (row) => row.item_type === "command_execution" || row.item_type === "dynamic_tool",
+          )
+          .map((row) => row.sequence);
+        const resultsSequences = rows
+          .filter((row) => row.item_type === "file_search" || row.item_type === "web_search")
+          .map((row) => row.sequence);
+        // The projected item may have changed since the read, so ask again in the write.
+        if (outputSequences.length > 0) {
+          const updated = yield* sql`
+            UPDATE orchestration_events
+            SET payload_json = json_remove(payload_json, '$.output')
+            WHERE ${sql.in("sequence", outputSequences)}
+              AND ${options.matching}
+            RETURNING sequence
+          `;
+          truncatedEventCount += updated.length;
+        }
+        if (resultsSequences.length > 0) {
+          const updated = yield* sql`
+            UPDATE orchestration_events
+            SET payload_json = json_remove(payload_json, '$.results')
+            WHERE ${sql.in("sequence", resultsSequences)}
+              AND ${options.matching}
+            RETURNING sequence
+          `;
+          truncatedEventCount += updated.length;
+        }
+        const pageFull = rows.length === TRUNCATE_BATCH_SIZE;
+        const nextSequence = pageFull ? rows.at(-1)!.sequence : windowEnd;
+        // Saved per page, so an interrupted first pass does not start over.
+        if (nextSequence > afterSequence) {
+          yield* writeMetadata(options.cursorName, nextSequence, options.now);
+        }
+        afterSequence = nextSequence;
+        yield* options.betweenPages;
+        if (firstFresh !== null && !pageFull) break;
+      }
+
+      return { truncatedEventCount, through: afterSequence };
+    });
+
     const truncateStaleTurnItemPayloads = Effect.fnUntraced(function* (
       cutoffIso: string,
       betweenPages: Effect.Effect<void>,
       options: {
         readonly offline: boolean;
+        // Large outputs that expire before the rest, when early truncation is on.
+        readonly large: { readonly cutoffIso: string; readonly thresholdBytes: number } | undefined;
         readonly eventsThrough: number;
+        readonly largeEventsThrough: number;
         readonly turnItemsCursor: number;
         readonly turnItemsEnd: number;
         readonly head: number;
@@ -857,6 +992,16 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       },
     ) {
       let truncatedTurnItemCount = 0;
+      const large = options.large;
+      const latestCutoffIso = large?.cutoffIso ?? cutoffIso;
+      const expiredOrLargeTurnItem = large
+        ? sql`(
+              updated_at < ${cutoffIso}
+              OR length(CAST(json_extract(payload_json, CASE
+                WHEN type IN ('command_execution', 'dynamic_tool') THEN '$.output' ELSE '$.results'
+              END) AS BLOB)) > ${large.thresholdBytes}
+            )`
+        : sql`1 = 1`;
       const bounds = yield* sql<{ readonly row_id: number }>`
         SELECT COALESCE(MAX(rowid), 0) AS row_id FROM orchestration_v2_projection_turn_items
       `.pipe(NodeSqliteClient.readOnly);
@@ -883,12 +1028,13 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             AND type IN ('command_execution', 'dynamic_tool', 'file_search', 'web_search')
             AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
             AND inline_work_output = 0
-            AND updated_at < ${cutoffIso}
+            AND updated_at < ${latestCutoffIso}
             AND json_valid(payload_json)
             AND (
               (type IN ('command_execution', 'dynamic_tool') AND json_type(payload_json, '$.output') IS NOT NULL)
               OR (type IN ('file_search', 'web_search') AND json_type(payload_json, '$.results') IS NOT NULL)
             )
+            AND ${expiredOrLargeTurnItem}
           ORDER BY rowid
           LIMIT ${TRUNCATE_BATCH_SIZE}
         `.pipe(NodeSqliteClient.readOnly);
@@ -898,21 +1044,33 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const resultsRowids = rows
           .filter((row) => row.type === "file_search" || row.type === "web_search")
           .map((row) => row.rowid);
+        // The rows were read outside the write, so a row that changed since must still qualify.
+        const stillExpired = sql`inline_work_output = 0
+          AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+          AND updated_at < ${latestCutoffIso}
+          AND json_valid(payload_json)
+          AND ${expiredOrLargeTurnItem}`;
         if (outputRowids.length > 0) {
-          yield* sql`
+          const updated = yield* sql`
             UPDATE orchestration_v2_projection_turn_items
             SET payload_json = json_remove(payload_json, '$.output')
             WHERE ${sql.in("rowid", outputRowids)}
+              AND type IN ('command_execution', 'dynamic_tool')
+              AND ${stillExpired}
+            RETURNING rowid
           `;
-          truncatedTurnItemCount += outputRowids.length;
+          truncatedTurnItemCount += updated.length;
         }
         if (resultsRowids.length > 0) {
-          yield* sql`
+          const updated = yield* sql`
             UPDATE orchestration_v2_projection_turn_items
             SET payload_json = json_remove(payload_json, '$.results')
             WHERE ${sql.in("rowid", resultsRowids)}
+              AND type IN ('file_search', 'web_search')
+              AND ${stillExpired}
+            RETURNING rowid
           `;
-          truncatedTurnItemCount += resultsRowids.length;
+          truncatedTurnItemCount += updated.length;
         }
         // A full page may leave matches behind in the same window.
         afterRowid = rows.length < TRUNCATE_BATCH_SIZE ? windowEnd : rows.at(-1)!.rowid;
@@ -922,76 +1080,37 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       yield* writeMetadata(TOOL_OUTPUT_TURN_ITEMS_CURSOR, cycleDone ? 0 : afterRowid, options.now);
       yield* writeMetadata(TOOL_OUTPUT_TURN_ITEMS_END, cycleDone ? 0 : cycleEnd, options.now);
 
-      let truncatedEventCount = 0;
-      let afterSequence = options.eventsThrough;
-      while (afterSequence < options.head) {
-        let windowEnd = Math.min(afterSequence + TRUNCATE_SCAN_WINDOW, options.head);
-        // Stop before the first candidate still too new, so the stored cursor never passes a row
-        // that can still expire. An older-stamped row behind it waits until that one expires.
-        const fresh = yield* sql<{ readonly sequence: number | null }>`
-          SELECT MIN(sequence) AS sequence
-          FROM orchestration_events NOT INDEXED
-          WHERE sequence > ${afterSequence}
-            AND sequence <= ${windowEnd}
-            AND application_event_version = 2
-            AND aggregate_kind = 'thread'
-            AND event_type = 'turn-item.updated'
-            AND occurred_at >= ${cutoffIso}
-        `.pipe(NodeSqliteClient.readOnly);
-        const firstFresh = fresh[0]?.sequence ?? null;
-        if (firstFresh !== null) windowEnd = firstFresh - 1;
-        const rows = yield* sql<{ readonly sequence: number; readonly item_type: string }>`
-          SELECT sequence, json_extract(payload_json, '$.type') AS item_type
-          FROM orchestration_events NOT INDEXED
-          WHERE sequence > ${afterSequence}
-            AND sequence <= ${windowEnd}
-            AND application_event_version = 2
-            AND aggregate_kind = 'thread'
-            AND event_type = 'turn-item.updated'
-            AND occurred_at < ${cutoffIso}
-            AND json_valid(payload_json)
-            AND json_extract(payload_json, '$.type') IN ('command_execution', 'dynamic_tool', 'file_search', 'web_search')
-            AND json_extract(payload_json, '$.status') IN ('completed', 'failed', 'cancelled', 'interrupted')
-            AND (
-              (json_extract(payload_json, '$.type') IN ('command_execution', 'dynamic_tool') AND json_type(payload_json, '$.output') IS NOT NULL)
-              OR (json_extract(payload_json, '$.type') IN ('file_search', 'web_search') AND json_type(payload_json, '$.results') IS NOT NULL)
-            )
-          ORDER BY sequence
-          LIMIT ${TRUNCATE_BATCH_SIZE}
-        `.pipe(NodeSqliteClient.readOnly);
-        const outputSequences = rows
-          .filter(
-            (row) => row.item_type === "command_execution" || row.item_type === "dynamic_tool",
-          )
-          .map((row) => row.sequence);
-        const resultsSequences = rows
-          .filter((row) => row.item_type === "file_search" || row.item_type === "web_search")
-          .map((row) => row.sequence);
-        if (outputSequences.length > 0) {
-          yield* sql`
-            UPDATE orchestration_events
-            SET payload_json = json_remove(payload_json, '$.output')
-            WHERE ${sql.in("sequence", outputSequences)}
-          `;
-          truncatedEventCount += outputSequences.length;
-        }
-        if (resultsSequences.length > 0) {
-          yield* sql`
-            UPDATE orchestration_events
-            SET payload_json = json_remove(payload_json, '$.results')
-            WHERE ${sql.in("sequence", resultsSequences)}
-          `;
-          truncatedEventCount += resultsSequences.length;
-        }
-        const pageFull = rows.length === TRUNCATE_BATCH_SIZE;
-        const nextSequence = pageFull ? rows.at(-1)!.sequence : windowEnd;
-        // Saved per page, so an interrupted first pass does not start over.
-        if (nextSequence > afterSequence) {
-          yield* writeMetadata(TOOL_OUTPUT_EVENTS_THROUGH, nextSequence, options.now);
-        }
-        afterSequence = nextSequence;
-        yield* betweenPages;
-        if (firstFresh !== null && !pageFull) break;
+      // Events carry no inline_work_output column, so ask the projected item.
+      const notInlineWorkOutput = sql`NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_turn_items AS inline_item
+        WHERE inline_item.turn_item_id = json_extract(orchestration_events.payload_json, '$.id')
+          AND inline_item.inline_work_output = 1
+      )`;
+      const general = yield* truncateStaleEventPayloads({
+        cursorName: TOOL_OUTPUT_EVENTS_THROUGH,
+        after: options.eventsThrough,
+        cutoffIso,
+        matching: notInlineWorkOutput,
+        head: options.head,
+        now: options.now,
+        betweenPages,
+      });
+      let truncatedEventCount = general.truncatedEventCount;
+      if (large) {
+        const early = yield* truncateStaleEventPayloads({
+          cursorName: LARGE_OUTPUT_EVENTS_THROUGH,
+          after: Math.max(options.largeEventsThrough, general.through),
+          cutoffIso: large.cutoffIso,
+          matching: sql`length(CAST(json_extract(payload_json, CASE
+              WHEN json_extract(payload_json, '$.type') IN ('command_execution', 'dynamic_tool')
+              THEN '$.output' ELSE '$.results'
+            END) AS BLOB)) > ${large.thresholdBytes}
+            AND ${notInlineWorkOutput}`,
+          head: options.head,
+          now: options.now,
+          betweenPages,
+        });
+        truncatedEventCount += early.truncatedEventCount;
       }
 
       return { truncatedTurnItemCount, truncatedEventCount };
@@ -1011,7 +1130,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           FROM orchestration_v2_projection_metadata
           WHERE projection_name IN (
             'thread-projections', ${EVENT_LOG_PRUNE_MARK}, ${EVENT_LOG_PRUNED_THROUGH},
-            ${LEGACY_RECEIPTS_THROUGH}, ${TOOL_OUTPUT_EVENTS_THROUGH},
+            ${LEGACY_RECEIPTS_THROUGH}, ${TOOL_OUTPUT_EVENTS_THROUGH}, ${LARGE_OUTPUT_EVENTS_THROUGH},
             ${TOOL_OUTPUT_TURN_ITEMS_CURSOR}, ${TOOL_OUTPUT_TURN_ITEMS_END}
           )
         `.pipe(NodeSqliteClient.readOnly);
@@ -1071,15 +1190,27 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           yield* writeMetadata(LEGACY_RECEIPTS_THROUGH, legacy.legacyReceiptsThrough, now);
         }
 
-        const cutoffIso = DateTime.formatIso(
-          DateTime.subtract(now, { milliseconds: Duration.toMillis(RETAINED_TOOL_OUTPUT_HISTORY) }),
-        );
+        const cutoffBefore = (history: Duration.Duration) =>
+          DateTime.formatIso(DateTime.subtract(now, { milliseconds: Duration.toMillis(history) }));
+        const cutoffIso = cutoffBefore(toolOutputRetention.history);
+        // Nothing to do early unless large outputs expire before the rest.
+        const large =
+          toolOutputRetention.large &&
+          Duration.toMillis(toolOutputRetention.large.history) <
+            Duration.toMillis(toolOutputRetention.history)
+            ? {
+                cutoffIso: cutoffBefore(toolOutputRetention.large.history),
+                thresholdBytes: toolOutputRetention.large.thresholdBytes,
+              }
+            : undefined;
         const truncated = yield* truncateStaleTurnItemPayloads(
           cutoffIso,
           offline ? Effect.void : betweenPages,
           {
             offline,
+            large,
             eventsThrough: read(TOOL_OUTPUT_EVENTS_THROUGH)?.last_sequence ?? 0,
+            largeEventsThrough: read(LARGE_OUTPUT_EVENTS_THROUGH)?.last_sequence ?? 0,
             turnItemsCursor: read(TOOL_OUTPUT_TURN_ITEMS_CURSOR)?.last_sequence ?? 0,
             turnItemsEnd: read(TOOL_OUTPUT_TURN_ITEMS_END)?.last_sequence ?? 0,
             head,
