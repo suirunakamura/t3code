@@ -1566,7 +1566,8 @@ export const make = Effect.gen(function* () {
                   run?.detail ?? "Workflow run cancelled.",
                 );
               }
-              if (closeAgentSteps) {
+              // The mark lets cleanup start, which a turn not yet looked up must hold back.
+              if (closeAgentSteps && unresolved.length === 0) {
                 yield* sql`
                 INSERT INTO workflow_marks (run_id, name, count)
                 SELECT ${runId}, ${CANCEL_STOP_PASS}, 1 WHERE EXISTS (

@@ -104,8 +104,8 @@ export class WorkflowAgents extends Context.Service<
     }) => Effect.Effect<AgentTurn, WorkflowAgentError>;
     /**
      * The turn a `start` under `key` already made on a new thread here, for a step that stopped
-     * before recording it. None when this server has no such thread. Fails when it has one that
-     * cannot be matched to the step's turn.
+     * before recording it. None when this server has no such thread. A `final` failure means it
+     * has one that cannot be matched to the step's turn; any other failure may pass on a retry.
      */
     readonly started?: (input: {
       readonly key: string;

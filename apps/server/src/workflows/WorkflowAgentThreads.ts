@@ -274,6 +274,7 @@ const make = Effect.gen(function* () {
       if (shell.workflowRun?.runId !== origin.runId || shell.workflowRun.step !== origin.step) {
         return yield* new WorkflowAgentError({
           reason: `Thread ${id} does not belong to step ${origin.step} of run ${origin.runId}.`,
+          final: true,
         });
       }
       const records = yield* threads
@@ -281,7 +282,11 @@ const make = Effect.gen(function* () {
         .pipe(Effect.mapError(failed("Could not read the thread's turns")));
       const run = records.runs.find((candidate) => candidate.userMessageId === id);
       if (run === undefined) {
-        return yield* new WorkflowAgentError({ reason: `Thread ${id} has no turn for its step.` });
+        // A launch makes the thread and its first turn in one command, so none will appear.
+        return yield* new WorkflowAgentError({
+          reason: `Thread ${id} has no turn for its step.`,
+          final: true,
+        });
       }
       return Option.some({ threadId: id, turnId: run.id });
     }),

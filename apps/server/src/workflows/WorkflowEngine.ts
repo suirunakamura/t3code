@@ -1467,7 +1467,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
 
   /**
    * A start cut short can leave a turn its step never recorded, which would go on unstopped.
-   * Records it, and returns the steps whose turn could not be looked up.
+   * Records it, fails a step whose thread is not its own, and returns the steps whose turn could
+   * not be looked up for now.
    */
   const recordStarted = Effect.fn("WorkflowEngine.recordStarted")(function* (runId: string) {
     if (startedTurn === undefined) return [];
@@ -1484,7 +1485,10 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             step: name,
             error: found.failure,
           });
-          return true;
+          if (!found.failure.final) return true;
+          // Asking again cannot help, and that thread is not this step's to stop.
+          yield* store.stepEnded(runId, name, "failed", found.failure.reason);
+          return false;
         }
         if (Option.isSome(found.success)) {
           const turn = found.success.value;
