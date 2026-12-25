@@ -73,6 +73,7 @@ const RETAINED_EVENT_HISTORY = Duration.days(1);
 const DEFAULT_TOOL_OUTPUT_RETENTION_DAYS = 7;
 // Only used once early truncation is switched on.
 const DEFAULT_LARGE_OUTPUT_THRESHOLD_BYTES = 64 * 1024;
+const MIN_LARGE_OUTPUT_THRESHOLD_BYTES = 1024;
 const MAX_TOOL_OUTPUT_RETENTION_DAYS = 36_500;
 // Small pages bound work on the reader worker and synchronous fallback. 200 rows is still a
 // short write transaction (well under busy_timeout) and quarters the per-page overhead.
@@ -122,30 +123,36 @@ export const DELETED_THREAD_CONTENT_TABLES = [
   "projection_thread_messages",
 ] as const;
 
-// Stripping output cannot be undone, so a value that does not parse keeps the default behavior.
-const readInteger = (name: string, max: number) => {
+// Stripping output cannot be undone, so a value that does not parse or is out of range is ignored.
+const readInteger = (name: string, min: number, max: number) => {
   const value = process.env[name]?.trim();
   if (value === undefined || !/^(0|[1-9]\d*)$/.test(value)) return undefined;
-  return Number(value) <= max ? Number(value) : undefined;
+  const parsed = Number(value);
+  return parsed >= min && parsed <= max ? parsed : undefined;
 };
 
 const readToolOutputRetention = () => {
-  const days = readInteger("T3_SQLITE_TURN_ITEM_RETENTION_DAYS", MAX_TOOL_OUTPUT_RETENTION_DAYS);
+  const days = readInteger("T3_SQLITE_TURN_ITEM_RETENTION_DAYS", 1, MAX_TOOL_OUTPUT_RETENTION_DAYS);
   // Early truncation is off unless minutes are given, so "off" and negatives need no case.
   const minutes = readInteger(
     "T3_SQLITE_LARGE_OUTPUT_RETENTION_MINUTES",
+    0,
     MAX_TOOL_OUTPUT_RETENTION_DAYS * 24 * 60,
   );
-  const thresholdBytes =
-    process.env.T3_SQLITE_LARGE_OUTPUT_THRESHOLD_BYTES === undefined
-      ? DEFAULT_LARGE_OUTPUT_THRESHOLD_BYTES
-      : readInteger("T3_SQLITE_LARGE_OUTPUT_THRESHOLD_BYTES", Number.MAX_SAFE_INTEGER);
+  const thresholdBytes = readInteger(
+    "T3_SQLITE_LARGE_OUTPUT_THRESHOLD_BYTES",
+    MIN_LARGE_OUTPUT_THRESHOLD_BYTES,
+    Number.MAX_SAFE_INTEGER,
+  );
   return {
     history: Duration.days(days ?? DEFAULT_TOOL_OUTPUT_RETENTION_DAYS),
     large:
-      minutes === undefined || thresholdBytes === undefined
+      minutes === undefined
         ? undefined
-        : { history: Duration.minutes(minutes), thresholdBytes },
+        : {
+            history: Duration.minutes(minutes),
+            thresholdBytes: thresholdBytes ?? DEFAULT_LARGE_OUTPUT_THRESHOLD_BYTES,
+          },
   };
 };
 
@@ -1031,21 +1038,33 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const resultsRowids = rows
           .filter((row) => row.type === "file_search" || row.type === "web_search")
           .map((row) => row.rowid);
+        // The rows were read outside the write, so a row that changed since must still qualify.
+        const stillExpired = sql`inline_work_output = 0
+          AND status IN ('completed', 'failed', 'cancelled', 'interrupted')
+          AND updated_at < ${latestCutoffIso}
+          AND json_valid(payload_json)
+          AND ${expiredOrLargeTurnItem}`;
         if (outputRowids.length > 0) {
-          yield* sql`
+          const updated = yield* sql`
             UPDATE orchestration_v2_projection_turn_items
             SET payload_json = json_remove(payload_json, '$.output')
             WHERE ${sql.in("rowid", outputRowids)}
+              AND type IN ('command_execution', 'dynamic_tool')
+              AND ${stillExpired}
+            RETURNING rowid
           `;
-          truncatedTurnItemCount += outputRowids.length;
+          truncatedTurnItemCount += updated.length;
         }
         if (resultsRowids.length > 0) {
-          yield* sql`
+          const updated = yield* sql`
             UPDATE orchestration_v2_projection_turn_items
             SET payload_json = json_remove(payload_json, '$.results')
             WHERE ${sql.in("rowid", resultsRowids)}
+              AND type IN ('file_search', 'web_search')
+              AND ${stillExpired}
+            RETURNING rowid
           `;
-          truncatedTurnItemCount += resultsRowids.length;
+          truncatedTurnItemCount += updated.length;
         }
         // A full page may leave matches behind in the same window.
         afterRowid = rows.length < TRUNCATE_BATCH_SIZE ? windowEnd : rows.at(-1)!.rowid;
@@ -1055,11 +1074,17 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       yield* writeMetadata(TOOL_OUTPUT_TURN_ITEMS_CURSOR, cycleDone ? 0 : afterRowid, options.now);
       yield* writeMetadata(TOOL_OUTPUT_TURN_ITEMS_END, cycleDone ? 0 : cycleEnd, options.now);
 
+      // Events carry no inline_work_output column, so ask the projected item.
+      const notInlineWorkOutput = sql`NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_turn_items AS inline_item
+        WHERE inline_item.turn_item_id = json_extract(orchestration_events.payload_json, '$.id')
+          AND inline_item.inline_work_output = 1
+      )`;
       const general = yield* truncateStaleEventPayloads({
         cursorName: TOOL_OUTPUT_EVENTS_THROUGH,
         after: options.eventsThrough,
         cutoffIso,
-        matching: sql`1 = 1`,
+        matching: notInlineWorkOutput,
         head: options.head,
         now: options.now,
         betweenPages,
@@ -1070,16 +1095,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           cursorName: LARGE_OUTPUT_EVENTS_THROUGH,
           after: Math.max(options.largeEventsThrough, general.through),
           cutoffIso: large.cutoffIso,
-          // Events carry no inline_work_output column, so ask the projected item.
           matching: sql`length(CAST(json_extract(payload_json, CASE
               WHEN json_extract(payload_json, '$.type') IN ('command_execution', 'dynamic_tool')
               THEN '$.output' ELSE '$.results'
             END) AS BLOB)) > ${large.thresholdBytes}
-            AND NOT EXISTS (
-              SELECT 1 FROM orchestration_v2_projection_turn_items AS inline_item
-              WHERE inline_item.turn_item_id = json_extract(orchestration_events.payload_json, '$.id')
-                AND inline_item.inline_work_output = 1
-            )`,
+            AND ${notInlineWorkOutput}`,
           head: options.head,
           now: options.now,
           betweenPages,
