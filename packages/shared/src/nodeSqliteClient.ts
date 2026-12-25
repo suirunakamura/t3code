@@ -930,10 +930,10 @@ const CHECKPOINT_NOTIFY_MS = 50;
 // doubles up to the maximum while attempts make no progress, as under a pinned reader.
 const CHECKPOINT_RETRY_MIN_MS = 1_000;
 const CHECKPOINT_RETRY_MAX_MS = 5_000;
-// If checkpoints fall behind constant writes, the writer checkpoints itself, delaying writes only.
-// Sized well above CHECKPOINT_FRAMES because PASSIVE runs during active writes leave a tail that
-// grows the WAL across passes until a quiet gap lets it reset.
-const WRITER_BACKSTOP_FRAMES = 20_000;
+// SQLite's automatic threshold counts the entire WAL, including frames already copied.
+// A reader can prevent reset across many successful PASSIVE passes. Once the threshold
+// is crossed every commit would try another checkpoint while holding the writer permit.
+const WAL_RESET_TARGET_FRAMES = 20_000;
 
 // Opt-in overrides for diagnosing checkpoint stalls. Unset or invalid values keep the defaults.
 const checkpointFullfsync = (value: string | undefined) =>
@@ -1449,7 +1449,10 @@ const check = (force, retry) => {
     clearTimeout(retryTimer);
     retryTimer = undefined;
     const backlog = state.log - state.checkpointed;
-    if (backlog >= workerData.frames || (result.busy && backlog > 0)) {
+    // At the former writer threshold, drain even a small tail in a quiet gap so
+    // the next writer can reset the WAL. A pinned reader still gets backoff.
+    if (backlog >= workerData.frames ||
+        (backlog > 0 && (result.busy || state.log >= workerData.resetTargetFrames))) {
       // Any movement counts, including a lower count after the WAL restarted.
       const progressed = state.checkpointed !== before.checkpointed;
       retryDelay =
@@ -1496,6 +1499,7 @@ const sqliteVersion = () => {
 // Returns the writer's per-statement notification, or undefined when the writer checkpoints alone.
 const startCheckpointWorker = Effect.fnUntraced(function* (
   filename: string,
+  onFailure: () => void,
   onCheckpoint?: (sample: CheckpointSample) => void,
   onChecked?: (sample: CheckpointChecked) => void,
 ) {
@@ -1520,6 +1524,7 @@ const startCheckpointWorker = Effect.fnUntraced(function* (
         workerData: {
           filename,
           frames: CHECKPOINT_FRAMES,
+          resetTargetFrames: WAL_RESET_TARGET_FRAMES,
           maxAgeMs,
           retryMinMs: CHECKPOINT_RETRY_MIN_MS,
           retryMaxMs: CHECKPOINT_RETRY_MAX_MS,
@@ -1538,6 +1543,7 @@ const startCheckpointWorker = Effect.fnUntraced(function* (
     if (stopped) return;
     stopped = true;
     void worker.terminate();
+    onFailure();
     runFork(warn(reason));
   };
   worker.on(
@@ -1849,8 +1855,31 @@ const make = Effect.fn("makeWithDatabase")(function* (
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
+    const runFork = Effect.runForkWith(yield* Effect.context<never>());
+    // Serialize both changes with transactions and with each other, including an
+    // asynchronous worker startup failure while the first PRAGMA is in flight.
+    let failed = false;
+    const configureCheckpoint = semaphore.withPermits(1)(
+      Effect.suspend(() =>
+        opened.executeUnprepared(
+          `PRAGMA wal_autocheckpoint = ${failed ? WAL_RESET_TARGET_FRAMES : 0}`,
+          [],
+          undefined,
+        ),
+      ),
+    );
     checkpointAfterWrite = yield* startCheckpointWorker(
       options.filename,
+      () => {
+        failed = true;
+        runFork(
+          configureCheckpoint.pipe(
+            Effect.catch((cause) =>
+              Effect.logError("Failed to restore SQLite writer checkpoints", { cause }),
+            ),
+          ),
+        );
+      },
       (sample) => {
         writerWindow?.recordCheckpoint(sample);
         if (healthEnabled)
@@ -1860,13 +1889,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
         if (healthEnabled) uncheckpointedFrames = Math.max(0, sample.log - sample.checkpointed);
       },
     );
-    if (checkpointAfterWrite !== undefined) {
-      yield* opened.executeUnprepared(
-        `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
-        [],
-        undefined,
-      );
-    }
+    if (checkpointAfterWrite !== undefined) yield* configureCheckpoint;
   }
   const readerPool = { unavailable: false };
   const configuredReaderPoolSize = readerPoolSize(env.T3_SQLITE_READER_POOL_SIZE);
