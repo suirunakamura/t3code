@@ -927,14 +927,14 @@ export const make = Effect.gen(function* () {
     placesReturning: Effect.fn("WorkflowStore.placesReturning")(function* (runId) {
       const rows = yield* sql`
         SELECT 1 FROM workflow_pool_places WHERE run_id = ${runId} AND state = 'returning' LIMIT 1
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows.length > 0;
     }),
     placesPending: Effect.fn("WorkflowStore.placesPending")(function* (runId) {
       const rows = yield* sql`
         SELECT 1 FROM workflow_pool_places
         WHERE run_id = ${runId} AND state IN ('returning', 'back') LIMIT 1
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows.length > 0;
     }),
     placesGiven: Effect.gen(function* () {
@@ -950,7 +950,7 @@ export const make = Effect.gen(function* () {
       UNION ALL
       SELECT seq, pool, run_id, name, 'returning' AS state
       FROM workflow_pool_places WHERE state = 'back'
-    `.pipe(Effect.orDie),
+    `.pipe(NodeSqliteClient.readOnly, Effect.orDie),
     changes,
     runStarted: Effect.fn("WorkflowStore.runStarted")(function* (run) {
       const at = yield* now;
@@ -1338,12 +1338,12 @@ export const make = Effect.gen(function* () {
         SELECT ${waitColumns} FROM workflow_waits
         WHERE woke_json IS NOT NULL AND signalled_at <= ${before}
           AND run_id IN (SELECT run_id FROM workflow_runs WHERE ended_at IS NULL)
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
     }),
     waitsClaimed: Effect.fn("WorkflowStore.waitsClaimed")(function* (runId) {
       return yield* sql<WaitRow>`
         SELECT ${waitColumns} FROM workflow_waits WHERE run_id = ${runId} AND woke_json IS NOT NULL
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
     }),
     mailDeliver: Effect.fn("WorkflowStore.mailDeliver")(function* (signalId, runId, name, woke) {
       const outcome = yield* sql
@@ -1398,7 +1398,7 @@ export const make = Effect.gen(function* () {
             SELECT 1 FROM workflow_steps s WHERE s.run_id = r.run_id AND s.status = 'running'
           )
         ORDER BY ended_at LIMIT ${limit}
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
     }),
     enginePruned: Effect.fn("WorkflowStore.enginePruned")(function* (runId) {
       const at = yield* now;
@@ -1477,10 +1477,11 @@ export const make = Effect.gen(function* () {
       SELECT c.* FROM workflow_runs c
       JOIN workflow_runs p ON p.run_id = c.parent_run_id
       WHERE c.ended_at IS NULL AND p.status = 'cancelled'
-    `.pipe(Effect.orDie),
+    `.pipe(NodeSqliteClient.readOnly, Effect.orDie),
     unfinished: sql<{ workflow: string; version: number | bigint }>`
       SELECT workflow, version FROM workflow_runs WHERE ended_at IS NULL
     `.pipe(
+      NodeSqliteClient.readOnly,
       Effect.map((rows) =>
         rows.map((row) => ({ workflow: row.workflow, version: Number(row.version) })),
       ),
@@ -1488,13 +1489,14 @@ export const make = Effect.gen(function* () {
     ),
     everyRun: Effect.fn("WorkflowStore.everyRun")(function* (status) {
       return yield* sql<RunRow>`SELECT * FROM workflow_runs WHERE status = ${status}`.pipe(
+        NodeSqliteClient.readOnly,
         Effect.orDie,
       );
     }),
     signalSeen: Effect.fn("WorkflowStore.signalSeen")(function* (signalId) {
       const rows = yield* sql`
         SELECT 1 FROM workflow_signals WHERE signal_id = ${signalId}
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows.length > 0;
     }),
     mark: Effect.fn("WorkflowStore.mark")(function* (runId, name) {
@@ -1510,7 +1512,7 @@ export const make = Effect.gen(function* () {
       const rows = yield* sql<RunSummaryRow>`
         SELECT ${columns} FROM workflow_runs WHERE parent_run_id = ${runId}
         ${state === "unfinished" ? sql`AND ended_at IS NULL` : sql``}
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return result === "preview" ? yield* cacheResultPreviews(rows) : rows;
     }),
     stepsCancelled: Effect.fn("WorkflowStore.stepsCancelled")(
@@ -1585,7 +1587,7 @@ export const make = Effect.gen(function* () {
           SELECT 1 FROM workflow_steps
           WHERE run_id = ${runId} AND kind = 'agent' AND status = 'running'
         )
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows.length > 0;
     }),
     runsToEnd: Effect.fn("WorkflowStore.runsToEnd")(function* (step, tries, tags) {
@@ -1598,7 +1600,7 @@ export const make = Effect.gen(function* () {
         LEFT JOIN workflow_steps s ON s.run_id = r.run_id AND s.name = ${step}
         WHERE r.status = 'cancelled' AND ${sql.in("r.engine_tag", tags)}
           AND (s.status IS NULL OR (s.status != 'completed' AND s.attempts < ${tries}))
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
     }),
     // CROSS JOIN starts from the few running steps: SQLite would otherwise read every cancelled run.
     cancelsCutShort: Effect.fn("WorkflowStore.cancelsCutShort")(function* (except) {
@@ -1616,7 +1618,7 @@ export const make = Effect.gen(function* () {
       SELECT c.* FROM workflow_waits w
       CROSS JOIN workflow_runs c ON c.parent_run_id = w.run_id AND c.parent_wait = w.name
       WHERE w.signalled_at IS NULL AND c.ended_at IS NOT NULL
-    `.pipe(Effect.orDie),
+    `.pipe(NodeSqliteClient.readOnly, Effect.orDie),
     stepThread: Effect.fn("WorkflowStore.stepThread")(
       function* (runId, name, threadId, environment, turnId) {
         yield* write(
@@ -1638,7 +1640,7 @@ export const make = Effect.gen(function* () {
       }>`
         SELECT name, thread_id, environment_id, turn_id FROM workflow_steps
         WHERE run_id = ${runId} AND status = 'running' AND thread_id IS NOT NULL
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows.map((row) => ({
         name: row.name,
         turn: {
@@ -1660,7 +1662,7 @@ export const make = Effect.gen(function* () {
               WHERE workflow = ${address.workflow} AND key = ${address.channel} AND signalled_at IS NULL
               ORDER BY opened_at LIMIT 1
             `
-      ).pipe(Effect.orDie);
+      ).pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows[0];
     }),
     waitsOn: Effect.fn("WorkflowStore.waitsOn")(function* (key, workflow) {
@@ -1676,13 +1678,13 @@ export const make = Effect.gen(function* () {
               WHERE workflow = ${workflow} AND key = ${key} AND signalled_at IS NULL
               ORDER BY opened_at
             `
-      ).pipe(Effect.orDie);
+      ).pipe(NodeSqliteClient.readOnly, Effect.orDie);
     }),
     waitsPastDeadline: Effect.flatMap(now, (at) =>
       sql<WaitRow>`
         SELECT ${waitColumns} FROM workflow_waits
         WHERE deadline IS NOT NULL AND deadline <= ${at} AND signalled_at IS NULL
-      `.pipe(Effect.orDie),
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie),
     ),
     latestThreads: Effect.fn("WorkflowStore.latestThreads")(function* (runIds) {
       if (runIds.length === 0) return new Map();
@@ -1735,7 +1737,7 @@ export const make = Effect.gen(function* () {
             WHERE run_id = counts.run_id AND kind != 'queue'
             ORDER BY started_at DESC, rowid DESC LIMIT 1)
         )
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return new Map(
         rows.map((row) => [
           row.run_id,
@@ -1760,6 +1762,7 @@ export const make = Effect.gen(function* () {
         (SELECT COUNT(*) FROM workflow_runs WHERE ended_at IS NULL) AS active,
         (SELECT COUNT(*) FROM workflow_runs) AS total
     `.pipe(
+      NodeSqliteClient.readOnly,
       Effect.orDie,
       Effect.map((rows) => ({
         needsYou: Number(rows[0]?.questions ?? 0) + Number(rows[0]?.paused ?? 0),
@@ -1782,7 +1785,7 @@ export const make = Effect.gen(function* () {
     requests: sql<WaitRow>`
       SELECT ${waitColumns} FROM workflow_waits
       WHERE request_json IS NOT NULL AND signalled_at IS NULL ORDER BY opened_at, run_id, name
-    `.pipe(Effect.orDie),
+    `.pipe(NodeSqliteClient.readOnly, Effect.orDie),
     requestsOf: Effect.fn("WorkflowStore.requestsOf")(function* (runIds) {
       if (runIds.length === 0) return [];
       return yield* sql<WaitRow>`
@@ -1790,7 +1793,7 @@ export const make = Effect.gen(function* () {
         WHERE run_id IN (SELECT value FROM json_each(${jsonText([...new Set(runIds)])}))
           AND request_json IS NOT NULL AND signalled_at IS NULL
         ORDER BY opened_at, run_id, name
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
     }),
     waitingAmong: Effect.fn("WorkflowStore.waitingAmong")(function* (runIds) {
       if (runIds.length === 0) return [];
@@ -1799,7 +1802,7 @@ export const make = Effect.gen(function* () {
         WHERE run_id IN (SELECT value FROM json_each(${jsonText([...new Set(runIds)])}))
           AND (status = 'paused' OR run_id IN (${openQuestionRuns}))
         ORDER BY started_at DESC, rowid DESC
-      `.pipe(Effect.orDie, Effect.flatMap(cacheResultPreviews));
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie, Effect.flatMap(cacheResultPreviews));
     }),
     waitingOnPerson: sql<{ runs: number; questions: number }>`
       SELECT
@@ -1808,6 +1811,7 @@ export const make = Effect.gen(function* () {
         (SELECT COUNT(*) FROM workflow_waits
           WHERE request_json IS NOT NULL AND signalled_at IS NULL) AS questions
     `.pipe(
+      NodeSqliteClient.readOnly,
       Effect.orDie,
       Effect.map((rows) => ({
         runs: Number(rows[0]?.runs ?? 0),
@@ -1820,13 +1824,13 @@ export const make = Effect.gen(function* () {
       WHERE watch_json IS NOT NULL AND signalled_at IS NULL
         AND json_type(watch_json, '$.pullRequest') IS NOT NULL
       ORDER BY opened_at
-    `.pipe(Effect.orDie),
+    `.pipe(NodeSqliteClient.readOnly, Effect.orDie),
     agentWatches: sql<WaitRow>`
       SELECT ${waitColumns} FROM workflow_waits
       WHERE watch_json IS NOT NULL AND signalled_at IS NULL
         AND json_type(watch_json, '$.agent') IS NOT NULL
       ORDER BY opened_at
-    `.pipe(Effect.orDie),
+    `.pipe(NodeSqliteClient.readOnly, Effect.orDie),
     mailPut: Effect.fn("WorkflowStore.mailPut")(function* (mail) {
       yield* sql
         .withTransaction(
@@ -1861,7 +1865,7 @@ export const make = Effect.gen(function* () {
         SELECT signal_id, address, value_json, sender_json FROM workflow_mail
         WHERE ${sql.in("address", addresses.map(mailAddress))} AND expires_at > ${at}
         ORDER BY rowid LIMIT ${passed.size + 1}
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       const mail = rows.find((row) => !passed.has(row.signal_id));
       const address = addresses.find((each) => mailAddress(each) === mail?.address);
       if (mail === undefined || address === undefined) return undefined;
@@ -1875,7 +1879,7 @@ export const make = Effect.gen(function* () {
     mailSender: Effect.fn("WorkflowStore.mailSender")(function* (signalId) {
       const rows = yield* sql<{ sender_json: string | null }>`
         SELECT sender_json FROM workflow_mail WHERE signal_id = ${signalId}
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       const kept = rows[0]?.sender_json;
       return kept === undefined || kept === null ? undefined : senderOf(kept);
     }),
@@ -1889,12 +1893,14 @@ export const make = Effect.gen(function* () {
     }).pipe(Effect.orDie),
     run: Effect.fn("WorkflowStore.run")(function* (runId) {
       const rows = yield* sql<RunRow>`SELECT * FROM workflow_runs WHERE run_id = ${runId}`.pipe(
+        NodeSqliteClient.readOnly,
         Effect.orDie,
       );
       return rows[0];
     }),
     runExists: Effect.fn("WorkflowStore.runExists")(function* (runId) {
       const rows = yield* sql`SELECT 1 FROM workflow_runs WHERE run_id = ${runId}`.pipe(
+        NodeSqliteClient.readOnly,
         Effect.orDie,
       );
       return rows.length > 0;
@@ -1920,7 +1926,7 @@ export const make = Effect.gen(function* () {
       const rows = yield* sql<RunRow>`
         SELECT * FROM workflow_runs WHERE workflow = ${workflow} AND idempotency_key = ${key}
         ORDER BY started_at LIMIT 1
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows[0];
     }),
     runsWhere: Effect.fn("WorkflowStore.runsWhere")(function* (filter) {
@@ -1980,7 +1986,7 @@ export const make = Effect.gen(function* () {
         SELECT ${columns} FROM workflow_runs r ${index}
         WHERE ${where}
         ORDER BY started_at DESC, rowid DESC LIMIT ${filter.limit ?? 500}
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
     }),
     runs: Effect.fn("WorkflowStore.runs")(function* (status, result) {
       const columns = result === "preview" ? previewColumns : summaryColumns;
@@ -2014,13 +2020,13 @@ export const make = Effect.gen(function* () {
               SELECT ${columns} FROM workflow_runs WHERE status = ${status}
               ORDER BY started_at DESC, rowid DESC LIMIT 500
             `
-      ).pipe(Effect.orDie);
+      ).pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return result === "preview" ? yield* cacheResultPreviews(rows) : rows;
     }),
     triggerNext: Effect.fn("WorkflowStore.triggerNext")(function* (triggerId) {
       const rows = yield* sql<{ next_at: string }>`
         SELECT next_at FROM workflow_triggers WHERE trigger_id = ${triggerId}
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows[0]?.next_at;
     }),
     triggerSet: Effect.fn("WorkflowStore.triggerSet")(function* (triggerId, nextAt) {
@@ -2030,6 +2036,7 @@ export const make = Effect.gen(function* () {
       `.pipe(Effect.orDie);
     }),
     triggerIds: sql<{ trigger_id: string }>`SELECT trigger_id FROM workflow_triggers`.pipe(
+      NodeSqliteClient.readOnly,
       Effect.map((rows) => rows.map((row) => row.trigger_id)),
       Effect.orDie,
       Effect.withSpan("WorkflowStore.triggerIds"),
@@ -2054,7 +2061,7 @@ export const make = Effect.gen(function* () {
     queuesForPlace: Effect.fn("WorkflowStore.queuesForPlace")(function* (runId, name) {
       const rows = yield* sql`
         SELECT 1 FROM workflow_steps WHERE run_id = ${runId} AND name = ${name} AND kind = 'queue'
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows.length > 0;
     }),
     steps: Effect.fn("WorkflowStore.steps")(function* (runId, includeAttempts = false) {
@@ -2065,8 +2072,9 @@ export const make = Effect.gen(function* () {
         SELECT s.name, s.kind,
                CASE WHEN back.seq IS NULL THEN s.status ELSE 'running' END AS status,
                s.attempts, s.detail, s.thread_id, s.environment_id, s.result_json, s.said,
-               ${includeAttempts
-                 ? sql`
+               ${
+                 includeAttempts
+                   ? sql`
                      (SELECT json_group_array(json_object(
                        'attempt', attempt, 'startedAt', started_at, 'finishedAt', finished_at,
                        'status', status, 'failureReason', failure_reason
@@ -2074,7 +2082,8 @@ export const make = Effect.gen(function* () {
                      FROM workflow_step_attempts WHERE run_id = s.run_id AND name = s.name
                      ) AS attempt_history_json,
                    `
-                 : sql``}
+                   : sql``
+               }
                s.started_at, CASE WHEN back.seq IS NULL THEN s.ended_at END AS ended_at,
                CASE WHEN s.kind = 'queue' AND (s.status = 'running' OR back.seq IS NOT NULL) THEN (
                  SELECT COUNT(*) FROM workflow_pool_places me
@@ -2095,7 +2104,7 @@ export const make = Effect.gen(function* () {
           ON s.kind = 'queue' AND back.run_id = s.run_id AND back.name = s.name
           AND back.state IN ('returning', 'back')
         WHERE s.run_id = ${runId} ORDER BY s.started_at, s.rowid
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
     }),
     referenceNoted: Effect.fn("WorkflowStore.referenceNoted")(function* (runId, step, reference) {
       const at = yield* now;
@@ -2160,7 +2169,7 @@ export const make = Effect.gen(function* () {
       const rows = yield* sql<ReferenceRow>`
         SELECT kind, key, address_json, title, url, state, steps_json, origin
         FROM workflow_run_references WHERE run_id = ${runId} ORDER BY rowid
-      `.pipe(Effect.orDie);
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
       return rows.map((row) => ({
         kind: row.kind,
         key: row.key,
