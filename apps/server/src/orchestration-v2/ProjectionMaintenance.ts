@@ -674,13 +674,22 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       const threads = yield* purgeableThreads(deletedThreadId);
       const now = DateTime.formatIso(yield* DateTime.now);
       let purged = 0;
+      const deletedByTable: Record<string, number> = Object.fromEntries(
+        [
+          ...DELETED_THREAD_CONTENT_TABLES,
+          "orchestration_events",
+          "orchestration_v2_effect_outbox",
+        ].map((table) => [table, 0]),
+      );
       // Each statement commits on its own, so a huge thread never holds the writer for long.
       const drain = Effect.fnUntraced(function* (
         deleteBatch: Effect.Effect<ReadonlyArray<unknown>, SqlError.SqlError>,
+        table: string,
       ) {
         for (;;) {
           const rows = yield* deleteBatch;
           purged += rows.length;
+          deletedByTable[table] = (deletedByTable[table] ?? 0) + rows.length;
           yield* Effect.yieldNow;
           yield* betweenPages;
           if (rows.length < PURGE_BATCH_SIZE) return;
@@ -727,17 +736,21 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             AND ${stillDeleted}
         `;
         for (const table of DELETED_THREAD_CONTENT_TABLES) {
-          yield* drain(sql`
+          yield* drain(
+            sql`
             DELETE FROM ${sql(table)}
             WHERE rowid IN (
               SELECT rowid FROM ${sql(table)} WHERE thread_id = ${threadId} LIMIT ${PURGE_BATCH_SIZE}
             )
               AND ${stillDeleted}
             RETURNING 1 AS purged
-          `);
+          `,
+            table,
+          );
         }
         // Keep only what the pruner keeps for any stream: replay still delivers the deletion.
-        yield* drain(sql`
+        yield* drain(
+          sql`
           DELETE FROM orchestration_events
           WHERE sequence IN (
             SELECT sequence FROM orchestration_events
@@ -761,14 +774,19 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           )
             AND ${stillDeleted}
           RETURNING 1 AS purged
-        `);
+        `,
+          "orchestration_events",
+        );
         // Settled requests can hold answers, feedback, and titles. A failed one stays as the
         // marker that keeps a deleted thread's worktree, so only its text goes.
-        yield* sql`
+        const deletedEffects = yield* sql`
           DELETE FROM orchestration_v2_effect_outbox
           WHERE thread_id = ${threadId} AND status IN ('succeeded', 'cancelled')
             AND ${stillDeleted}
+          RETURNING effect_id
         `;
+        deletedByTable.orchestration_v2_effect_outbox =
+          (deletedByTable.orchestration_v2_effect_outbox ?? 0) + deletedEffects.length;
         yield* sql`
           UPDATE orchestration_v2_effect_outbox
           SET payload_json = CASE
@@ -796,6 +814,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           WHERE thread_id = ${threadId} AND deleted_at IS NOT NULL
         `;
       }
+      yield* Effect.logInfo("Deleted thread content purge completed", {
+        deletedByTable,
+        threadCount: threads.length,
+      });
       return purged;
     });
 
@@ -1230,6 +1252,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             ? yield* pruneEventsOffline(throughSequence, head)
             : yield* pruneEvents(throughSequence, head, betweenPages);
         }
+        yield* Effect.logInfo("Event history pruning phase", {
+          executed: mark !== undefined && markIsDue,
+          deletedEventCount,
+        });
         // While a backlog remains, keep the old mark so it stays due and the next catch-up pass
         // prunes it as soon as projections advance, instead of waiting another retention period.
         if (mark === undefined || (markIsDue && backlogSequenceSpan === 0)) {
