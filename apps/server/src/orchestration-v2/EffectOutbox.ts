@@ -500,7 +500,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     )`;
     const recentStartClaim = (cutoff: string) => sql`
       recent.effect_type = 'provider-turn.start'
-      AND recent.attempt_count > 0
+      -- A restart resend waiting at the launch slot is claimed with attempt_count 0.
+      AND (recent.attempt_count > 0 OR recent.status = 'running')
       AND (
         (recent.status IN ('running', 'pending', 'failed') AND recent.updated_at > ${cutoff})
         -- The IN list repeats the prune index predicate so SQLite uses that index.
@@ -528,17 +529,39 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         AND json_extract(m.payload_json, '$.createdBy') = 'user'
         AND json_extract(m.payload_json, '$.scheduledTaskId') IS NULL
     )`;
+    const pendingRelease = sql`EXISTS (
+      SELECT 1 FROM orchestration_v2_effect_outbox release
+      WHERE release.thread_id = candidate.thread_id
+        AND release.status = 'pending'
+        AND release.rowid > candidate.rowid
+        AND release.effect_type IN (
+          'provider-session.detach', 'delegated-tasks.stop', 'terminal.cleanup'
+        )
+    )`;
     // Only ordinary capacity limits also yield to a pending release.
     const deferrableStart = sql`(
       ${turnStart("candidate", "autonomous")}
       AND NOT ${queuedUserRun}
+      AND NOT ${pendingRelease}
+    )`;
+    // A prompt that restart recovery sends again is capped like any start, but a held one
+    // blocks its thread, so it must not keep a user turn or a release waiting behind it.
+    const restartResend = sql`candidate.effect_id LIKE 'effect:restart-resend:%'`;
+    const restartResendMustPass = sql`(${restartResend} AND (${queuedUserRun} OR ${pendingRelease}))`;
+    // A resent prompt, a restart continuation, and a delegated task waking its parent go before
+    // new autonomous starts, so a freed slot is not taken by new work first.
+    const newAutonomousStart = sql`(
+      ${turnStart("candidate", "autonomous")}
+      AND NOT (${restartResend})
       AND NOT EXISTS (
-        SELECT 1 FROM orchestration_v2_effect_outbox release
-        WHERE release.thread_id = candidate.thread_id
-          AND release.status = 'pending'
-          AND release.rowid > candidate.rowid
-          AND release.effect_type IN (
-            'provider-session.detach', 'delegated-tasks.stop', 'terminal.cleanup'
+        SELECT 1 FROM orchestration_v2_projection_runs r
+        JOIN orchestration_v2_projection_messages m
+          ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+        WHERE r.run_id = json_extract(candidate.payload_json, '$.runId')
+          AND (
+            json_extract(r.payload_json, '$.restartContinuationOfRunId') IS NOT NULL
+            OR json_extract(m.payload_json, '$.delegatedCompletion') IS NOT NULL
+            OR json_extract(m.payload_json, '$.notification.source.kind') = 'delegated_task'
           )
       )
     )`;
@@ -576,8 +599,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       if (maxConcurrentTurns <= 0) return sql`0`;
       const cutoff = DateTime.formatIso(DateTime.subtractDuration(now, Duration.millis(maxWaitMs)));
       return sql`(
-        candidate.effect_id NOT LIKE 'effect:restart-%'
-        AND ${turnSlotsFull()}
+        ${turnSlotsFull()}
         -- Let one overdue start through after a quiet window so parents can wait for children.
         AND (candidate.created_at > ${cutoff} OR EXISTS (
           SELECT 1 FROM orchestration_v2_effect_outbox recent
@@ -586,7 +608,6 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           JOIN orchestration_v2_projection_messages m
             ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
           WHERE ${recentStartClaim(cutoff)}
-            AND recent.effect_id NOT LIKE 'effect:restart-%'
             AND ${autonomousMessage}
         ))
       )`;
@@ -648,8 +669,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       );
       return sql`(
         candidate.effect_type != 'provider-turn.start'
-        -- Restart recovery re-sends work that was already admitted; holding it would stall restarts.
-        OR candidate.effect_id LIKE 'effect:restart-%'
+        OR ${restartResendMustPass}
         OR NOT ${delegatedStart}
         OR NOT ${delegatedSlotsFull(runCap.max)}
         OR NOT EXISTS (
@@ -671,7 +691,6 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     const findCapBypasses = Effect.fnUntraced(
       function* (effect: OrchestrationEffectV2, lane: EffectLane | undefined) {
         if (effect.request.type !== "provider-turn.start") return [];
-        if (effect.id.startsWith("effect:restart-")) return [];
         const runId = effect.request.runId;
         const rows = yield* sql<{
           readonly delegated: number;
@@ -681,7 +700,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             ${
               runCap === undefined
                 ? sql`0`
-                : sql`(${delegatedStart} AND ${delegatedSlotsFull(runCap.max, runId)})`
+                : sql`(${delegatedStart} AND ${delegatedSlotsFull(runCap.max, runId)} AND NOT ${restartResendMustPass})`
             } AS delegated,
             ${
               maxConcurrentTurns <= 0 || (lane !== undefined && lane !== "turns")
@@ -1112,7 +1131,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               AND NOT ${heldByAdmission}
               AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
           `;
-          const first = sql`ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
+          // Ranking makes a claim read every eligible start instead of stopping at the oldest.
+          // Held starts are already read that way on each poll.
+          const rankStarts =
+            (lane === undefined || lane === "turns") &&
+            (maxConcurrentTurns > 0 || runCap !== undefined);
+          const first = sql`ORDER BY ${rankStarts ? sql`${newAutonomousStart},` : sql``} candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
           const demoteDeletedThreadCleanup = lane === undefined || lane === "housekeeping";
           const deletedThreadCleanup = sql`
             candidate.effect_type IN (
