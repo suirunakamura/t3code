@@ -17,6 +17,7 @@ import {
   RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as NodeOS from "node:os";
 import * as Context from "effect/Context";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -34,7 +35,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { forkParked } from "../serverActivation.ts";
 
-import { delegatedRunCap } from "./TurnAdmissionController.ts";
+import { delegatedRunCap, load1Defer } from "./TurnAdmissionController.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
@@ -241,6 +242,7 @@ export type OrchestrationEffectStatusV2 = typeof OrchestrationEffectStatusV2.Typ
 /** Receipts deduplicate retries, and restart re-enqueues need far less than a week. Retain failed rows to keep deleted-thread worktrees. */
 export const SETTLED_EFFECT_RETENTION = Duration.days(7);
 const PRUNE_BATCH_SIZE = 500;
+const LOAD_DEFER_LOG_INTERVAL_MS = 60_000;
 
 export interface OrchestrationEffectV2 {
   readonly id: string;
@@ -409,7 +411,41 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
   EffectOutboxV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
-    const runCap = delegatedRunCap(yield* HostProcess.Environment);
+    const environment = yield* HostProcess.Environment;
+    const runCap = delegatedRunCap(environment);
+    const loadDefer = load1Defer(environment);
+    // Reads the kernel's load average; nothing is spawned. Windows always reports 0.
+    const overload = () => {
+      if (loadDefer === undefined) return undefined;
+      const load1 = NodeOS.loadavg()[0] ?? 0;
+      return load1 > loadDefer.threshold ? { ...loadDefer, load1 } : undefined;
+    };
+    // Turn starts nobody typed: agents, workflows, the server and scheduled tasks. Stops, steers
+    // and a person's own turns are never held. A start with a person's turn queued behind it on
+    // the same thread is let through, or that turn would wait for the load to drop.
+    const autonomousStart = sql`(
+      candidate.effect_type = 'provider-turn.start'
+      AND EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs r
+        JOIN orchestration_v2_projection_messages m
+          ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+        WHERE r.run_id = json_extract(candidate.payload_json, '$.runId')
+          AND (
+            json_extract(m.payload_json, '$.createdBy') != 'user'
+            OR json_extract(m.payload_json, '$.scheduledTaskId') IS NOT NULL
+          )
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_runs r
+        JOIN orchestration_v2_projection_messages m
+          ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+        WHERE r.thread_id = candidate.thread_id
+          AND r.status = 'queued'
+          AND json_extract(m.payload_json, '$.createdBy') = 'user'
+          AND json_extract(m.payload_json, '$.scheduledTaskId') IS NULL
+      )
+    )`;
+    let lastLoadDeferLogAt = Number.NEGATIVE_INFINITY;
     if (runCap !== undefined) yield* Effect.logInfo("Delegated run cap is active", runCap);
     // A delegated start waits while `max` delegated runs are executing. If none was claimed for
     // `maxWaitMs`, one passes, so parents waiting on children cannot deadlock the queue.
@@ -849,10 +885,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         function* ({ workerId, lane, excludeRestartContinuations = false, delegateFilter }) {
           const now = yield* DateTime.now;
           const nowIso = DateTime.formatIso(now);
+          const loadGate = overload() ? sql`NOT ${autonomousStart}` : sql`1 = 1`;
           const eligible = sql`
             FROM orchestration_v2_effect_outbox AS candidate
             WHERE ${claimableCandidatePredicate(nowIso, excludeRestartContinuations, lane, delegateFilter)}
               AND ${belowDelegatedRunCap(now)}
+              AND ${loadGate}
               AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
           `;
           const first = sql`ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
@@ -927,16 +965,42 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       ),
       nextClaimableAt: Effect.fnUntraced(
         function* ({ lane, delegateFilter }: ClaimOptions = {}) {
+          const now = yield* DateTime.now;
+          const overloaded = overload();
+          // A held start is overdue, so without a later deadline idle workers would spin on it.
+          let retryAt = Option.none<DateTime.Utc>();
+          if (overloaded && (lane === undefined || lane === "turns")) {
+            const held = yield* sql`
+              SELECT 1
+              FROM orchestration_v2_effect_outbox AS candidate
+              WHERE ${claimableCandidatePredicate(DateTime.formatIso(now), false, lane, delegateFilter)}
+                AND ${autonomousStart}
+              LIMIT 1
+            `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
+            if (held.length > 0) {
+              retryAt = Option.some(DateTime.add(now, { milliseconds: overloaded.retryMs }));
+              const nowMs = DateTime.toEpochMillis(now);
+              if (nowMs - lastLoadDeferLogAt >= LOAD_DEFER_LOG_INTERVAL_MS) {
+                lastLoadDeferLogAt = nowMs;
+                yield* Effect.logWarning("Deferring autonomous turn starts under host load", {
+                  load1: overloaded.load1,
+                  threshold: overloaded.threshold,
+                  retryMs: overloaded.retryMs,
+                });
+              }
+            }
+          }
           const rows = yield* sql<{ readonly available_at: string | null }>`
             SELECT candidate.available_at AS available_at
             FROM orchestration_v2_effect_outbox AS candidate
             WHERE ${claimableCandidatePredicate(undefined, false, lane, delegateFilter)}
-              AND ${belowDelegatedRunCap(yield* DateTime.now)}
+              AND ${belowDelegatedRunCap(now)}
+              AND ${overloaded ? sql`NOT ${autonomousStart}` : sql`1 = 1`}
             ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id
             LIMIT 1
           `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
           const availableAt = rows[0]?.available_at;
-          if (availableAt === undefined || availableAt === null) return Option.none();
+          if (availableAt === undefined || availableAt === null) return retryAt;
           const parsed = DateTime.make(availableAt);
           if (Option.isNone(parsed)) {
             return yield* new EffectOutboxError({
@@ -944,7 +1008,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               cause: `Invalid available_at timestamp: ${availableAt}`,
             });
           }
-          return parsed;
+          return Option.isSome(retryAt) && DateTime.isLessThan(retryAt.value, parsed.value)
+            ? retryAt
+            : parsed;
         },
         Effect.mapError((cause) =>
           isEffectOutboxError(cause)
