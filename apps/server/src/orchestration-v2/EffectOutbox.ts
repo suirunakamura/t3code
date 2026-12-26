@@ -665,12 +665,13 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         )
       )`;
     };
-    // The wait window lets a start through although its cap is full. Record each one.
-    // Untraced like the claim it runs inside.
-    const logCapBypass = Effect.fnUntraced(
+    // The wait window lets a start through although its cap is full. This reads which caps were
+    // full inside the claim's transaction; the caller records them once the claim has committed.
+    // Untraced like that claim.
+    const findCapBypasses = Effect.fnUntraced(
       function* (effect: OrchestrationEffectV2, lane: EffectLane | undefined) {
-        if (effect.request.type !== "provider-turn.start") return;
-        if (effect.id.startsWith("effect:restart-")) return;
+        if (effect.request.type !== "provider-turn.start") return [];
+        if (effect.id.startsWith("effect:restart-")) return [];
         const runId = effect.request.runId;
         const rows = yield* sql<{
           readonly delegated: number;
@@ -691,26 +692,21 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           WHERE candidate.effect_id = ${effect.id}
         `.pipe(Effect.withTracerEnabled(false));
         const found = rows[0];
-        if (found === undefined) return;
-        const bypassed = [
+        if (found === undefined) return [];
+        return [
           ...(found.delegated && runCap !== undefined
             ? [{ cap: "delegated-runs", max: runCap.max, maxWaitMs: runCap.maxWaitMs }]
             : []),
           ...(found.concurrency
             ? [{ cap: "concurrent-turns", max: maxConcurrentTurns, maxWaitMs }]
             : []),
-        ];
-        for (const entry of bypassed) {
-          yield* Effect.logWarning("Admitted a turn start over a full cap after the wait window", {
-            effectId: effect.id,
-            runId,
-            ...entry,
-          });
-        }
+        ].map((entry) => ({ effectId: effect.id, runId, ...entry }));
       },
-      // The row is already claimed; a failed log read must not lose it.
+      // A failed check must not lose the claim; the warning says the record may be missing.
       Effect.catchCause((cause) =>
-        Effect.logWarning("Failed to check a turn start against the admission caps", cause),
+        Effect.logWarning("Failed to check a turn start against the admission caps", cause).pipe(
+          Effect.as([]),
+        ),
       ),
       Effect.uninterruptible,
     );
@@ -1167,13 +1163,21 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             const row = rows[0];
             if (row === undefined) return undefined;
             const decoded = yield* Effect.result(rowToEffect(row));
-            if (Result.isSuccess(decoded)) yield* logCapBypass(decoded.success, lane);
-            return { row, decoded };
+            const bypassed = Result.isSuccess(decoded)
+              ? yield* findCapBypasses(decoded.success, lane)
+              : [];
+            return { row, decoded, bypassed };
           });
           while (true) {
             const claimed = yield* sql.withTransaction(claim).pipe(Effect.withTracerEnabled(false));
             if (claimed === undefined) return Option.none();
-            const { row, decoded } = claimed;
+            const { row, decoded, bypassed } = claimed;
+            for (const entry of bypassed) {
+              yield* Effect.logWarning(
+                "Admitted a turn start over a full cap after the wait window",
+                entry,
+              );
+            }
             if (Result.isSuccess(decoded)) {
               cancellationSignals.set(row.effect_id, Deferred.makeUnsafe<void>());
               return Option.some(decoded.success);
