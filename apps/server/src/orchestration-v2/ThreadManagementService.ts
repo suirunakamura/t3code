@@ -540,6 +540,14 @@ export interface ThreadManagementServiceShape {
     input: ThreadManagementSendInput,
   ) => Effect.Effect<ThreadManagementSendResult, ThreadManagementFailure>;
   /**
+   * Bring back a cleaned-up worktree ahead of a send, so an automated sender can do that
+   * slow part before it reads the operator stop. A failure is left to the send to report.
+   */
+  readonly restoreThreadWorktree?: (input: {
+    readonly projectId: ProjectId;
+    readonly threadId: ThreadId;
+  }) => Effect.Effect<void>;
+  /**
    * Send now for a scheduled task's queued run: moves its message into the running turn only
    * when it steers that turn as is. False, or a refused dispatch, leaves the message queued.
    */
@@ -2295,7 +2303,19 @@ const make = Effect.gen(function* () {
     if (failures[0] !== undefined) return yield* failures[0];
   });
 
+  const restoreThreadWorktree = (input: {
+    readonly projectId: ProjectId;
+    readonly threadId: ThreadId;
+  }) =>
+    getProjectThreadRecords(input, []).pipe(
+      Effect.flatMap(({ thread }) =>
+        thread.archivedAt === null ? worktreeRestore.restore(thread) : Effect.void,
+      ),
+      Effect.ignore,
+    );
+
   return ThreadManagementService.of({
+    restoreThreadWorktree,
     ensureLegacyTranscript,
     searchThreadStream: (input) =>
       Stream.unwrap(

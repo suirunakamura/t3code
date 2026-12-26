@@ -1507,11 +1507,18 @@ export const layer = Layer.effect(
                 resolveWorkspaceStrategy(active.projectId, active.workspaceStrategy),
               )
             : undefined;
+        // The same for a bound thread whose worktree was cleaned up.
+        if (active.threadId !== null && threadManagement.restoreThreadWorktree !== undefined) {
+          yield* threadManagement.restoreThreadWorktree({
+            projectId: active.projectId,
+            threadId: ThreadId.make(active.threadId),
+          });
+        }
         // A pause or edit while the checks above awaited wins; the next poll reads the saved task.
         if (
           (checksQueuedRun ||
-            (trigger === "scheduled" &&
-              (active.gateScript !== undefined || freshWorkspace !== undefined))) &&
+            // Every timed run awaits the folder lookup or the restore above.
+            trigger === "scheduled") &&
           (yield* findTask(active.id))?.updatedAt !== active.updatedAt
         ) {
           return { task: active, threadId: null, dispatchFailed: false };

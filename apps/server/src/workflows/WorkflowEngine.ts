@@ -882,8 +882,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* new WorkflowNotRegisteredError({ workflow: row.engine_tag });
     }
     if (row.ended_at !== null) return;
+    // The step marks its run paused from inside the engine, a moment before the engine records
+    // the failure. Resuming in that moment would do nothing, so the record is waited for.
+    const failureRecorded = withEngine(engine.poll(runId)).pipe(
+      Effect.repeat({
+        until: (result) => Option.isSome(result) && result.value._tag === "Suspended",
+        schedule: Schedule.spaced(RESUME_LOOK_EVERY),
+        times: RESUME_LOOKS,
+      }),
+    );
     // A run already resumed and waiting for its places is let through, or nothing resumes it.
     if (row.status === "paused") {
+      // Waited before the stop is read, so no wait sits between that read and the resume.
+      yield* failureRecorded;
       const stopped = yield* stopPolicyBlock(row.engine_tag.replace(/@.*$/, ""));
       if (stopped !== null) {
         // The sweep's own resume leaves the run paused and asks again later.
@@ -913,15 +924,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* placesFreed;
         return "queued" as const;
       }
-      // The step marks its run paused from inside the engine, a moment before the engine records
-      // the failure. Resuming in that moment would do nothing, so the record is waited for.
-      yield* withEngine(engine.poll(runId)).pipe(
-        Effect.repeat({
-          until: (result) => Option.isSome(result) && result.value._tag === "Suspended",
-          schedule: Schedule.spaced(RESUME_LOOK_EVERY),
-          times: RESUME_LOOKS,
-        }),
-      );
+      if (row.status !== "paused") yield* failureRecorded;
       yield* withEngine(engine.resume(runId));
       yield* store.runUnheld(runId);
       return true;
