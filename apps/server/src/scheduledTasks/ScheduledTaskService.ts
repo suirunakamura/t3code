@@ -1343,7 +1343,10 @@ export const layer = Layer.effect(
         Effect.catchTags({
           ProcessSpawnError: (error) =>
             thread !== null && root !== undefined && root !== cwd
-              ? runIn(root)
+              ? stopPolicyBlock(task.id).pipe(
+                  // A stop that began meanwhile keeps the failure; the caller reads it again.
+                  Effect.flatMap((block) => (block === null ? runIn(root) : Effect.fail(error))),
+                )
               : Effect.fail(error),
         }),
         Effect.result,
@@ -1529,6 +1532,15 @@ export const layer = Layer.effect(
                 resolveWorkspaceStrategy(active.projectId, active.workspaceStrategy),
               )
             : undefined;
+        // And the Git call the launch would otherwise make before it creates the thread.
+        const folderBranch =
+          freshWorkspace !== undefined &&
+          Exit.isSuccess(freshWorkspace) &&
+          freshWorkspace.value.type === "root" &&
+          freshWorkspace.value.branch === undefined &&
+          threadLaunch.currentFolderBranch !== undefined
+            ? yield* threadLaunch.currentFolderBranch(active.projectId)
+            : undefined;
         // The same for a bound thread whose worktree was cleaned up.
         if (active.threadId !== null && threadManagement.restoreThreadWorktree !== undefined) {
           yield* threadManagement.restoreThreadWorktree({
@@ -1660,6 +1672,7 @@ export const layer = Layer.effect(
                       runtimeMode: active.runtimeMode,
                       interactionMode: active.interactionMode,
                       workspaceStrategy,
+                      ...(folderBranch === undefined ? {} : { folderBranch }),
                       initialMessage: {
                         messageId,
                         scheduledTaskId: active.id,
