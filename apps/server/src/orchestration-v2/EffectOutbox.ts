@@ -689,7 +689,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             } AS concurrency
           FROM orchestration_v2_effect_outbox AS candidate
           WHERE candidate.effect_id = ${effect.id}
-        `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
+        `.pipe(Effect.withTracerEnabled(false));
         const found = rows[0];
         if (found === undefined) return;
         const bypassed = [
@@ -1160,14 +1160,22 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             )
             RETURNING *
           `;
-          while (true) {
-            const rows = yield* claimStatement.pipe(Effect.withTracerEnabled(false));
+          // The bypass check shares the claim's transaction, so no other write can change the
+          // counts between admitting the start and recording how it got in.
+          const claim = Effect.gen(function* () {
+            const rows = yield* claimStatement;
             const row = rows[0];
-            if (row === undefined) return Option.none();
+            if (row === undefined) return undefined;
             const decoded = yield* Effect.result(rowToEffect(row));
+            if (Result.isSuccess(decoded)) yield* logCapBypass(decoded.success, lane);
+            return { row, decoded };
+          });
+          while (true) {
+            const claimed = yield* sql.withTransaction(claim).pipe(Effect.withTracerEnabled(false));
+            if (claimed === undefined) return Option.none();
+            const { row, decoded } = claimed;
             if (Result.isSuccess(decoded)) {
               cancellationSignals.set(row.effect_id, Deferred.makeUnsafe<void>());
-              yield* logCapBypass(decoded.success, lane);
               return Option.some(decoded.success);
             }
             // Left running, an unreadable row would block every later effect on its thread.
