@@ -9,6 +9,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  ORCHESTRATOR_MCP_HELD_TASK_NEXT,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   TurnItemId,
   type OrchestrationV2ForceStopThreadResult,
@@ -99,9 +100,11 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
   SUBAGENT_RESULT_TURN_ITEM_TYPES,
@@ -1595,6 +1598,10 @@ function threadListRowsWithinBudget(
 }
 
 const make = Effect.gen(function* () {
+  // Optional: without it a held child is waited on like any other.
+  const effectOutbox = Option.getOrUndefined(
+    yield* Effect.serviceOption(EffectOutbox.EffectOutboxV2),
+  );
   const observe = yield* HistoryReads.HistoryReads;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
@@ -2432,6 +2439,7 @@ const make = Effect.gen(function* () {
     requestedTimeoutMs: number | undefined,
     restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R> = (effect) =>
       effect,
+    childRunId?: RunId,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     const timeoutMs = Math.min(
       MAX_WAIT_TIMEOUT_MS,
@@ -2470,16 +2478,40 @@ const make = Effect.gen(function* () {
       );
     const delivered = (waited: Option.Option<OrchestratorMcpDelegateTaskResult>) =>
       Option.isSome(waited) && isTerminalTaskStatus(waited.value.status);
+    const wait = waitForTask(scope, taskId, timeoutMs).pipe(
+      Effect.map((result) => ({ held: false, result })),
+    );
+    // A child that a full cap keeps from starting may only start once this caller's turn ends,
+    // so give up the wait as soon as it is held. A preparing child is queued later; keep checking.
+    const isStartHeld = effectOutbox?.isStartHeld;
+    const untilHeld =
+      isStartHeld === undefined || childRunId === undefined
+        ? undefined
+        : isStartHeld(childRunId).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("orchestrator-mcp.delegate-task.held-check-failed", {
+                taskId,
+                error,
+              }).pipe(Effect.as(false)),
+            ),
+            Effect.repeat({ until: (held) => held, schedule: Schedule.spaced("2 seconds") }),
+            Effect.as({ held: true, result: Option.none<OrchestratorMcpDelegateTaskResult>() }),
+          );
     // The finalizer runs uninterruptibly, and only the wait and the fallback read are
     // restored, so a cancel just before or after the wait still upgrades without the read
     // acknowledging a result the caller never receives.
-    const waited = yield* restore(waitForTask(scope, taskId, timeoutMs)).pipe(
+    const { held, result: waited } = yield* restore(
+      untilHeld === undefined ? wait : Effect.raceFirst(wait, untilHeld),
+    ).pipe(
       Effect.onExit((exit) =>
-        Exit.isSuccess(exit) && delivered(exit.value) ? Effect.void : upgradeWake,
+        Exit.isSuccess(exit) && delivered(exit.value.result) ? Effect.void : upgradeWake,
       ),
     );
     if (Option.isSome(waited) && delivered(waited)) return waited.value;
-    return yield* restore(readTask(scope, taskId, Option.isNone(waited), true));
+    const current = yield* restore(readTask(scope, taskId, !held && Option.isNone(waited), true));
+    return held && current.next !== undefined
+      ? { ...current, next: ORCHESTRATOR_MCP_HELD_TASK_NEXT }
+      : current;
   });
 
   /**
@@ -3545,7 +3577,16 @@ const make = Effect.gen(function* () {
             });
           }
           return yield* input.mode === "wait"
-            ? awaitTask(scope, taskId, key, input.timeoutMs, restore)
+            ? awaitTask(
+                scope,
+                taskId,
+                key,
+                input.timeoutMs,
+                restore,
+                childRunEvent?.event.type === "run.created"
+                  ? childRunEvent.event.payload.id
+                  : undefined,
+              )
             : restore(readTask(scope, taskId, false, true));
         }),
       );
