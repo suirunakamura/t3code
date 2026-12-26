@@ -144,7 +144,12 @@ const make = Effect.gen(function* () {
       );
     }, Effect.scoped);
     return Effect.gen(function* () {
-      if (!(yield* readLayout).incrementalVacuum) return;
+      if (!(yield* readLayout).incrementalVacuum) {
+        yield* Effect.logInfo("Database space reclamation skipped", {
+          reason: "incremental vacuum disabled",
+        });
+        return;
+      }
       const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
       const limit = Math.min(free[0]?.freelist_count ?? 0, RECLAIM_PAGES_PER_PASS);
       while (reclaimed < limit) {
@@ -154,6 +159,10 @@ const make = Effect.gen(function* () {
         // A foreground write can reuse free pages between batches.
         if ((yield* reclaimBatch(batch)) < batch) break;
       }
+      yield* Effect.logInfo("Database space reclamation completed", {
+        reclaimedPages: reclaimed,
+        availablePages: free[0]?.freelist_count ?? 0,
+      });
     }).pipe(
       Effect.ensuring(
         Effect.suspend(() => Effect.annotateCurrentSpan("db.reclaimed_pages", reclaimed)),
@@ -186,25 +195,9 @@ const make = Effect.gen(function* () {
     yield* fs.writeFileString(compactedAtPath, String(completedAt)).pipe(Effect.ignore);
     catchingUp = result.hasMoreExpired || result.deletedEventCount >= CATCH_UP_DELETED_EVENTS;
     yield* Effect.logInfo("Orchestration history compaction lag", {
-      backlogSequenceSpan: result.backlogSequenceSpan,
-      hasMoreExpired: result.hasMoreExpired,
-      deletedEventCount: result.deletedEventCount,
-      truncatedTurnItemCount: result.truncatedTurnItemCount,
-      reclaimableBytes: result.reclaimableBytes,
-      headSequence: result.headSequence,
-      prunedThrough: result.prunedThrough,
-      retainedSequenceSpan: result.retainedSequenceSpan,
+      ...result,
       nextPassInHours: Duration.toHours(catchingUp ? CATCH_UP_INTERVAL : COMPACTION_INTERVAL),
     });
-    if (
-      result.deletedEventCount > 0 ||
-      result.deletedReceiptCount > 0 ||
-      result.purgedRowCount > 0 ||
-      result.truncatedTurnItemCount > 0 ||
-      result.truncatedEventCount > 0
-    ) {
-      yield* Effect.logInfo("Compacted orchestration history", result);
-    }
   }).pipe(
     Effect.catch((cause) =>
       Effect.logWarning("Orchestration history compaction failed", { cause }),

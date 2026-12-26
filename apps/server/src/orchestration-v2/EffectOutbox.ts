@@ -262,7 +262,11 @@ type HostAdmissionHold =
   | { readonly reason: "global_pause"; readonly expiresAt: number };
 type AdmissionHold =
   | HostAdmissionHold
-  | { readonly reason: "concurrency"; readonly maxConcurrentTurns: number };
+  | {
+      readonly reason: "concurrency";
+      readonly maxConcurrentTurns: number;
+      readonly currentAtLeast: number;
+    };
 
 const readGlobalPauseExpiry = async (path: string): Promise<number> => {
   try {
@@ -585,7 +589,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           AND claimed.effect_type = 'provider-turn.restart')
     )`;
     // `exceptRunId` leaves out a run that was just claimed, to ask what it found on arrival.
-    const turnSlotsFull = (exceptRunId?: string) => sql`(
+    const turnSlotCount = (exceptRunId?: string) => sql`(
       SELECT COUNT(*) FROM (
         SELECT r.run_id FROM orchestration_v2_projection_runs r
         WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
@@ -596,7 +600,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           AND ${exceptRunId === undefined ? sql`1 = 1` : sql`r.run_id != ${exceptRunId}`}
         LIMIT ${maxConcurrentTurns}
       )
-    ) >= ${maxConcurrentTurns}`;
+    )`;
+    const turnSlotsFull = (exceptRunId?: string) =>
+      sql`${turnSlotCount(exceptRunId)} >= ${maxConcurrentTurns}`;
     // Count reservations as soon as a worker claims startup. The claim UPDATE checks the cap
     // atomically, so multiple workers cannot claim the same remaining capacity.
     const concurrencyHold = (now: DateTime.Utc) => {
@@ -630,7 +636,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       if (maxConcurrentTurns <= 0) return sql`0`;
       return sql`(${concurrencyHold(now)} AND ${deferrableStart})`;
     };
-    const lastDeferLogAt = new Map<AdmissionHold["reason"], number>();
+    const lastDeferLogAt = new Map<AdmissionHold["reason"] | "delegated", number>();
     if (runCap !== undefined) yield* Effect.logInfo("Delegated run cap is active", runCap);
     const delegatedThread = sql`(json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
       OR json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL)`;
@@ -644,7 +650,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         AND json_extract(m.payload_json, '$.createdBy') = 'agent'
         AND ${delegatedThread}
     )`;
-    const delegatedSlotsFull = (max: number, exceptRunId?: string) => sql`(
+    const delegatedSlotCount = (exceptRunId?: string) => sql`(
       SELECT COUNT(*) FROM orchestration_v2_projection_runs r
       JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
       JOIN orchestration_v2_projection_messages m
@@ -658,7 +664,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         AND json_extract(m.payload_json, '$.createdBy') != 'user'
         AND ${delegatedThread}
         AND ${exceptRunId === undefined ? sql`1 = 1` : sql`r.run_id != ${exceptRunId}`}
-    ) >= ${max}`;
+    )`;
+    const delegatedSlotsFull = (max: number, exceptRunId?: string) =>
+      sql`${delegatedSlotCount(exceptRunId)} >= ${max}`;
     // A delegated start waits while `max` delegated runs are executing. If none was claimed for
     // `maxWaitMs`, one passes, so parents waiting on children cannot deadlock the queue.
     // Evaluated inside the claim statement so concurrent workers cannot overshoot.
@@ -695,6 +703,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         const rows = yield* sql<{
           readonly delegated: number;
           readonly concurrency: number;
+          readonly delegated_count: number;
+          readonly concurrency_count: number;
         }>`
           SELECT
             ${
@@ -706,7 +716,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               maxConcurrentTurns <= 0 || (lane !== undefined && lane !== "turns")
                 ? sql`0`
                 : sql`(${deferrableStart} AND ${turnSlotsFull(runId)})`
-            } AS concurrency
+            } AS concurrency,
+            ${delegatedSlotCount(runId)} AS delegated_count,
+            ${turnSlotCount(runId)} AS concurrency_count
           FROM orchestration_v2_effect_outbox AS candidate
           WHERE candidate.effect_id = ${effect.id}
         `.pipe(Effect.withTracerEnabled(false));
@@ -714,10 +726,24 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         if (found === undefined) return [];
         return [
           ...(found.delegated && runCap !== undefined
-            ? [{ cap: "delegated-runs", max: runCap.max, maxWaitMs: runCap.maxWaitMs }]
+            ? [
+                {
+                  cap: "delegated-runs",
+                  current: found.delegated_count,
+                  max: runCap.max,
+                  maxWaitMs: runCap.maxWaitMs,
+                },
+              ]
             : []),
           ...(found.concurrency
-            ? [{ cap: "concurrent-turns", max: maxConcurrentTurns, maxWaitMs }]
+            ? [
+                {
+                  cap: "concurrent-turns",
+                  currentAtLeast: found.concurrency_count,
+                  max: maxConcurrentTurns,
+                  maxWaitMs,
+                },
+              ]
             : []),
         ].map((entry) => ({ effectId: effect.id, runId, ...entry }));
       },
@@ -1258,8 +1284,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             (lane === undefined || lane === "turns") &&
             (host.length > 0 || maxConcurrentTurns > 0)
           ) {
-            const held = yield* sql<{ readonly concurrency: number }>`
-              SELECT (${concurrencyHold(now)}) AS concurrency
+            const held = yield* sql<{
+              readonly concurrency: number;
+              readonly current_count: number;
+            }>`
+              SELECT (${concurrencyHold(now)}) AS concurrency, ${turnSlotCount()} AS current_count
               FROM orchestration_v2_effect_outbox AS candidate
               WHERE ${claimableCandidatePredicate(host, DateTime.formatIso(now), false, lane, delegateFilter)}
                 AND ${heldByAdmission}
@@ -1268,7 +1297,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             if (held[0] !== undefined) {
               retryAt = Option.some(DateTime.add(now, { milliseconds: retryMs }));
               const holds: AdmissionHold[] = [...host];
-              if (held[0].concurrency) holds.push({ reason: "concurrency", maxConcurrentTurns });
+              if (held[0].concurrency)
+                holds.push({
+                  reason: "concurrency",
+                  maxConcurrentTurns,
+                  currentAtLeast: held[0].current_count,
+                });
               const nowMs = DateTime.toEpochMillis(now);
               for (const hold of holds) {
                 if (
@@ -1284,6 +1318,33 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                   1,
                 );
               }
+            }
+          }
+          if (runCap !== undefined && (lane === undefined || lane === "turns")) {
+            const nowMs = DateTime.toEpochMillis(now);
+            if (nowMs - (lastDeferLogAt.get("delegated") ?? -Infinity) >= DEFER_LOG_INTERVAL_MS) {
+              lastDeferLogAt.set("delegated", nowMs);
+              // Observability only: a failed snapshot must not prevent the worker from claiming work.
+              yield* Effect.gen(function* () {
+                const held = yield* sql<{ readonly current_count: number }>`
+                  SELECT ${delegatedSlotCount()} AS current_count
+                  FROM orchestration_v2_effect_outbox AS candidate
+                  WHERE ${claimableCandidatePredicate(host, DateTime.formatIso(now), false, lane, delegateFilter)}
+                    AND NOT ${belowDelegatedRunCap(now)}
+                  LIMIT 1
+                `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
+                if (held[0] !== undefined) {
+                  yield* Effect.logWarning("Deferring delegated turn starts", {
+                    current: held[0].current_count,
+                    max: runCap.max,
+                    maxWaitMs: runCap.maxWaitMs,
+                  });
+                }
+              }).pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("Failed to observe delegated turn holds", { cause }),
+                ),
+              );
             }
           }
           const rows = yield* sql<{ readonly available_at: string | null }>`
@@ -1458,7 +1519,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         while (true) {
           const deleted = (yield* deleteBatch).length;
           pruned += deleted;
-          if (deleted < PRUNE_BATCH_SIZE) return pruned;
+          if (deleted < PRUNE_BATCH_SIZE) {
+            yield* Effect.logInfo("Settled effects pruning completed", {
+              deletedEffectCount: pruned,
+            });
+            return pruned;
+          }
           yield* Effect.yieldNow;
         }
       }).pipe(
