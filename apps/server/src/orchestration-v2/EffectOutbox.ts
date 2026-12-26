@@ -1,3 +1,8 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Read the optional host policy without adding a platform service dependency to the outbox.
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Resolve the optional host policy path without a platform service dependency.
+import * as NodePath from "node:path";
 import {
   CheckpointId,
   CheckpointScopeId,
@@ -17,7 +22,6 @@ import {
   RuntimeRequestId,
   ThreadId,
 } from "@t3tools/contracts";
-import * as NodeOS from "node:os";
 import * as Context from "effect/Context";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -26,6 +30,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
@@ -35,7 +40,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { forkParked } from "../serverActivation.ts";
 
-import { delegatedRunCap, load1Defer } from "./TurnAdmissionController.ts";
+import { delegatedRunCap, outboxAdmissionConfig } from "./TurnAdmissionController.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
@@ -242,7 +247,47 @@ export type OrchestrationEffectStatusV2 = typeof OrchestrationEffectStatusV2.Typ
 /** Receipts deduplicate retries, and restart re-enqueues need far less than a week. Retain failed rows to keep deleted-thread worktrees. */
 export const SETTLED_EFFECT_RETENTION = Duration.days(7);
 const PRUNE_BATCH_SIZE = 500;
-const LOAD_DEFER_LOG_INTERVAL_MS = 60_000;
+const DEFER_LOG_INTERVAL_MS = 60_000;
+const admissionDeferObservations = Metric.counter(
+  "t3.orchestration.outbox.admission.defer_observations",
+  {
+    description:
+      "Observations of overdue autonomous turn starts held by an admission gate, sampled per reason",
+  },
+);
+
+type HostAdmissionHold =
+  | { readonly reason: "load1"; readonly load1: number; readonly threshold: number }
+  | { readonly reason: "memory"; readonly freeMemMb: number; readonly minFreeMemMb: number }
+  | { readonly reason: "global_pause"; readonly expiresAt: number };
+type AdmissionHold =
+  | HostAdmissionHold
+  | { readonly reason: "concurrency"; readonly maxConcurrentTurns: number };
+
+const readGlobalPauseExpiry = async (path: string): Promise<number> => {
+  try {
+    // macctl atomically replaces an array of policies with expiry in Unix seconds.
+    const policies: unknown = JSON.parse(await NodeFSP.readFile(path, "utf8"));
+    if (!Array.isArray(policies)) return 0;
+    let latestExpiry = 0;
+    for (const policy of policies as ReadonlyArray<unknown>) {
+      if (
+        typeof policy === "object" &&
+        policy !== null &&
+        "kind" in policy &&
+        policy.kind === "global_pause" &&
+        "expires_at" in policy &&
+        typeof policy.expires_at === "number" &&
+        Number.isFinite(policy.expires_at)
+      ) {
+        latestExpiry = Math.max(latestExpiry, policy.expires_at);
+      }
+    }
+    return latestExpiry;
+  } catch {
+    return 0;
+  }
+};
 
 export interface OrchestrationEffectV2 {
   readonly id: string;
@@ -413,17 +458,56 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     const sql = yield* SqlClient.SqlClient;
     const environment = yield* HostProcess.Environment;
     const runCap = delegatedRunCap(environment);
-    const loadDefer = load1Defer(environment);
-    // Reads the kernel's load average; nothing is spawned. Windows always reports 0.
-    const overload = () => {
-      if (loadDefer === undefined) return undefined;
-      const load1 = NodeOS.loadavg()[0] ?? 0;
-      return load1 > loadDefer.threshold ? { ...loadDefer, load1 } : undefined;
-    };
+    const { load1Threshold, maxConcurrentTurns, maxWaitMs, minFreeMemMb, retryMs } =
+      outboxAdmissionConfig(environment);
+    const policyPath =
+      environment.T3_OUTBOX_STOP_POLICY_PATH?.trim() ||
+      NodePath.join(
+        environment.MACCTL_STATE_DIR?.trim() ||
+          NodePath.join(NodeOS.homedir(), ".t3", "ops-state", "macctl"),
+        "stop_policy.json",
+      );
+    const globalPauseExpiry =
+      policyPath === "0"
+        ? Effect.succeed(0)
+        : yield* Effect.promise(() => readGlobalPauseExpiry(policyPath)).pipe(
+            Effect.cachedWithTTL(Duration.seconds(1)),
+          );
+    const hostHolds = Effect.fnUntraced(function* (now: DateTime.Utc, lane?: EffectLane) {
+      const holds: HostAdmissionHold[] = [];
+      if (lane !== undefined && lane !== "turns") return holds;
+      if (load1Threshold > 0) {
+        const load1 = NodeOS.loadavg()[0] ?? 0;
+        if (load1 > load1Threshold)
+          holds.push({ reason: "load1", load1, threshold: load1Threshold });
+      }
+      if (minFreeMemMb > 0) {
+        const freeMemMb = NodeOS.freemem() / 1024 ** 2;
+        if (freeMemMb < minFreeMemMb) holds.push({ reason: "memory", freeMemMb, minFreeMemMb });
+      }
+      const expiresAt = yield* globalPauseExpiry;
+      if (expiresAt > DateTime.toEpochMillis(now) / 1_000) {
+        holds.push({ reason: "global_pause", expiresAt });
+      }
+      return holds;
+    });
+    const autonomousMessage = sql`(
+      json_extract(m.payload_json, '$.createdBy') != 'user'
+      OR json_extract(m.payload_json, '$.scheduledTaskId') IS NOT NULL
+    )`;
+    const recentStartClaim = (cutoff: string) => sql`
+      recent.effect_type = 'provider-turn.start'
+      AND recent.attempt_count > 0
+      AND (
+        (recent.status IN ('running', 'pending', 'failed') AND recent.updated_at > ${cutoff})
+        -- The IN list repeats the prune index predicate so SQLite uses that index.
+        OR (recent.status IN ('succeeded', 'cancelled') AND recent.completed_at > ${cutoff})
+      )
+    `;
     // Turn starts nobody typed: agents, workflows, the server and scheduled tasks. Stops, steers
     // and a person's own turns are never held. A pending start blocks every later effect on its
     // thread, so one with a person's turn or a release queued behind it is let through: order is
-    // kept and neither waits for the load to drop. A held queue entry is not waiting to run.
+    // kept and neither waits for admission. A held queue entry is not waiting to run.
     const autonomousStart = sql`(
       candidate.effect_type = 'provider-turn.start'
       AND EXISTS (
@@ -431,10 +515,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         JOIN orchestration_v2_projection_messages m
           ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
         WHERE r.run_id = json_extract(candidate.payload_json, '$.runId')
-          AND (
-            json_extract(m.payload_json, '$.createdBy') != 'user'
-            OR json_extract(m.payload_json, '$.scheduledTaskId') IS NOT NULL
-          )
+          AND ${autonomousMessage}
       )
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_v2_projection_runs r
@@ -456,7 +537,53 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           )
       )
     )`;
-    let lastLoadDeferLogAt = Number.NEGATIVE_INFINITY;
+    // Count reservations as soon as a worker claims startup. The claim UPDATE checks the cap
+    // atomically, so multiple workers cannot claim the same remaining capacity.
+    const concurrencyHold = (now: DateTime.Utc) => {
+      if (maxConcurrentTurns <= 0) return sql`0`;
+      const cutoff = DateTime.formatIso(DateTime.subtractDuration(now, Duration.millis(maxWaitMs)));
+      return sql`(
+        candidate.effect_id NOT LIKE 'effect:restart-%'
+        AND (
+          SELECT COUNT(*) FROM (
+            SELECT r.run_id FROM orchestration_v2_projection_runs r
+            WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+              AND (
+                r.status = 'running'
+                OR (r.status = 'starting' AND r.run_id IN (
+                  SELECT json_extract(claimed.payload_json, '$.runId')
+                  FROM orchestration_v2_effect_outbox claimed
+                  WHERE claimed.status = 'running'
+                    AND claimed.effect_type IN ('provider-turn.start', 'provider-turn.restart')
+                ))
+              )
+            LIMIT ${maxConcurrentTurns}
+          )
+        ) >= ${maxConcurrentTurns}
+        -- Let one overdue start through after a quiet window so parents can wait for children.
+        AND (candidate.created_at > ${cutoff} OR EXISTS (
+          SELECT 1 FROM orchestration_v2_effect_outbox recent
+          JOIN orchestration_v2_projection_runs r
+            ON r.run_id = json_extract(recent.payload_json, '$.runId')
+          JOIN orchestration_v2_projection_messages m
+            ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+          WHERE ${recentStartClaim(cutoff)}
+            AND recent.effect_id NOT LIKE 'effect:restart-%'
+            AND ${autonomousMessage}
+        ))
+      )`;
+    };
+    const admissionHold = (
+      now: DateTime.Utc,
+      holds: ReadonlyArray<HostAdmissionHold>,
+      lane?: EffectLane,
+    ) => {
+      if (lane !== undefined && lane !== "turns") return sql`0`;
+      if (holds.length > 0) return autonomousStart;
+      if (maxConcurrentTurns <= 0) return sql`0`;
+      return sql`(${concurrencyHold(now)} AND ${autonomousStart})`;
+    };
+    const lastDeferLogAt = new Map<AdmissionHold["reason"], number>();
     if (runCap !== undefined) yield* Effect.logInfo("Delegated run cap is active", runCap);
     // A delegated start waits while `max` delegated runs are executing. If none was claimed for
     // `maxWaitMs`, one passes, so parents waiting on children cannot deadlock the queue.
@@ -507,14 +634,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             ON r.run_id = json_extract(recent.payload_json, '$.runId')
           JOIN orchestration_v2_projection_messages m
             ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
-          WHERE recent.effect_type = 'provider-turn.start'
-            -- A start that was claimed and then retried or failed still used up the window.
-            AND recent.attempt_count > 0
-            AND (
-              (recent.status IN ('running', 'pending', 'failed') AND recent.updated_at > ${cutoff})
-              -- The IN list repeats the prune index predicate so SQLite uses that index.
-              OR (recent.status IN ('succeeded', 'cancelled') AND recent.completed_at > ${cutoff})
-            )
+          WHERE ${recentStartClaim(cutoff)}
             AND json_extract(m.payload_json, '$.createdBy') != 'user'
             AND ${delegatedThread}
         )
@@ -896,12 +1016,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         function* ({ workerId, lane, excludeRestartContinuations = false, delegateFilter }) {
           const now = yield* DateTime.now;
           const nowIso = DateTime.formatIso(now);
-          const loadGate = overload() ? sql`NOT ${autonomousStart}` : sql`1 = 1`;
+          const heldByAdmission = admissionHold(now, yield* hostHolds(now, lane), lane);
           const eligible = sql`
             FROM orchestration_v2_effect_outbox AS candidate
             WHERE ${claimableCandidatePredicate(nowIso, excludeRestartContinuations, lane, delegateFilter)}
               AND ${belowDelegatedRunCap(now)}
-              AND ${loadGate}
+              AND NOT ${heldByAdmission}
               AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
           `;
           const first = sql`ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
@@ -977,27 +1097,39 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       nextClaimableAt: Effect.fnUntraced(
         function* ({ lane, delegateFilter }: ClaimOptions = {}) {
           const now = yield* DateTime.now;
-          const overloaded = overload();
+          const host = yield* hostHolds(now, lane);
+          const heldByAdmission = admissionHold(now, host, lane);
           // A held start is overdue, so without a later deadline idle workers would spin on it.
           let retryAt = Option.none<DateTime.Utc>();
-          if (overloaded && (lane === undefined || lane === "turns")) {
-            const held = yield* sql`
-              SELECT 1
+          if (
+            (lane === undefined || lane === "turns") &&
+            (host.length > 0 || maxConcurrentTurns > 0)
+          ) {
+            const held = yield* sql<{ readonly concurrency: number }>`
+              SELECT (${concurrencyHold(now)}) AS concurrency
               FROM orchestration_v2_effect_outbox AS candidate
               WHERE ${claimableCandidatePredicate(DateTime.formatIso(now), false, lane, delegateFilter)}
-                AND ${autonomousStart}
+                AND ${heldByAdmission}
               LIMIT 1
             `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
-            if (held.length > 0) {
-              retryAt = Option.some(DateTime.add(now, { milliseconds: overloaded.retryMs }));
+            if (held[0] !== undefined) {
+              retryAt = Option.some(DateTime.add(now, { milliseconds: retryMs }));
+              const holds: AdmissionHold[] = [...host];
+              if (held[0].concurrency) holds.push({ reason: "concurrency", maxConcurrentTurns });
               const nowMs = DateTime.toEpochMillis(now);
-              if (nowMs - lastLoadDeferLogAt >= LOAD_DEFER_LOG_INTERVAL_MS) {
-                lastLoadDeferLogAt = nowMs;
-                yield* Effect.logWarning("Deferring autonomous turn starts under host load", {
-                  load1: overloaded.load1,
-                  threshold: overloaded.threshold,
-                  retryMs: overloaded.retryMs,
-                });
+              for (const hold of holds) {
+                if (
+                  nowMs - (lastDeferLogAt.get(hold.reason) ?? -Infinity) <
+                  DEFER_LOG_INTERVAL_MS
+                ) {
+                  continue;
+                }
+                lastDeferLogAt.set(hold.reason, nowMs);
+                yield* Effect.logWarning("Deferring autonomous turn starts", { ...hold, retryMs });
+                yield* Metric.update(
+                  Metric.withAttributes(admissionDeferObservations, { reason: hold.reason }),
+                  1,
+                );
               }
             }
           }
@@ -1006,7 +1138,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             FROM orchestration_v2_effect_outbox AS candidate
             WHERE ${claimableCandidatePredicate(undefined, false, lane, delegateFilter)}
               AND ${belowDelegatedRunCap(now)}
-              AND ${overloaded ? sql`NOT ${autonomousStart}` : sql`1 = 1`}
+              AND NOT ${heldByAdmission}
             ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id
             LIMIT 1
           `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
