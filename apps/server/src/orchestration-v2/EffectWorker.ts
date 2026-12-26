@@ -37,8 +37,6 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 
-const isProviderTurnControlError = Schema.is(ProviderTurnControlService.ProviderTurnControlError);
-
 export class OrchestrationEffectExecutionError extends Schema.TaggedError<OrchestrationEffectExecutionError>()(
   "OrchestrationEffectExecutionError",
   {
@@ -381,8 +379,8 @@ export const layerExecutor: Layer.Layer<
                   : { modelSelection: effect.request.modelSelection }),
               })
               .pipe(
-                Effect.tap(() =>
-                  Effect.gen(function* () {
+                Effect.matchEffect({
+                  onSuccess: Effect.fnUntraced(function* () {
                     if (effect.request.type !== "provider-turn.steer") return;
                     const messageId = effect.request.messageId;
                     const projection = yield* threads.getThreadRecords(
@@ -399,21 +397,38 @@ export const layerExecutor: Layer.Layer<
                       messageId: message.id,
                     });
                   }),
-                ),
-                Effect.catch((error) =>
-                  Effect.gen(function* () {
-                    if (
-                      !isProviderTurnControlError(error) ||
-                      (!error.turnCompleted && !error.steerDeclined) ||
-                      effect.request.type !== "provider-turn.steer"
-                    ) {
+                  onFailure: Effect.fnUntraced(function* (
+                    error: ProviderTurnControlService.ProviderTurnControlError,
+                  ) {
+                    if (effect.request.type !== "provider-turn.steer") {
                       return yield* error;
                     }
                     const projection = yield* threads.getThreadRecords(
                       effect.threadId,
-                      ["messages", "runs"],
-                      { messageIds: [effect.request.messageId] },
+                      ["messages", "runs", "providerTurns"],
+                      {
+                        messageIds: [effect.request.messageId],
+                        providerTurnIds: [effect.request.providerTurnId],
+                      },
                     );
+                    // Session lookup can fail before the adapter classifies a finished turn.
+                    // Only the original target can justify a follow-up for an unclassified failure.
+                    const { providerTurnId, providerThreadId } = effect.request;
+                    if (
+                      !error.turnCompleted &&
+                      !error.steerDeclined &&
+                      !projection.providerTurns.some(
+                        (turn) =>
+                          turn.id === providerTurnId &&
+                          turn.providerThreadId === providerThreadId &&
+                          (turn.status === "completed" ||
+                            turn.status === "failed" ||
+                            turn.status === "interrupted" ||
+                            turn.status === "cancelled"),
+                      )
+                    ) {
+                      return yield* error;
+                    }
                     const messageId = effect.request.messageId;
                     const message = projection.messages.find((item) => item.id === messageId);
                     const run = projection.runs.find((item) => item.id === message?.runId);
@@ -476,7 +491,7 @@ export const layerExecutor: Layer.Layer<
                         }),
                       );
                   }),
-                ),
+                }),
                 Effect.mapError(
                   (cause) =>
                     new OrchestrationEffectExecutionError({
