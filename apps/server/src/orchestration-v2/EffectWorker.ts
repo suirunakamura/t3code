@@ -414,25 +414,37 @@ export const layerExecutor: Layer.Layer<
                     // Session lookup can fail before the adapter classifies a finished turn.
                     // Only the original target can justify a follow-up for an unclassified failure.
                     const { providerTurnId, providerThreadId } = effect.request;
+                    const turn = projection.providerTurns.find(
+                      (item) =>
+                        item.id === providerTurnId && item.providerThreadId === providerThreadId,
+                    );
+                    if (turn?.runAttemptId == null) return yield* error;
                     if (
                       !error.turnCompleted &&
                       !error.steerDeclined &&
-                      !projection.providerTurns.some(
-                        (turn) =>
-                          turn.id === providerTurnId &&
-                          turn.providerThreadId === providerThreadId &&
-                          (turn.status === "completed" ||
-                            turn.status === "failed" ||
-                            turn.status === "interrupted" ||
-                            turn.status === "cancelled"),
-                      )
+                      turn.status !== "completed" &&
+                      turn.status !== "failed" &&
+                      turn.status !== "interrupted" &&
+                      turn.status !== "cancelled"
                     ) {
                       return yield* error;
                     }
                     const messageId = effect.request.messageId;
                     const message = projection.messages.find((item) => item.id === messageId);
-                    const run = projection.runs.find((item) => item.id === message?.runId);
-                    if (message === undefined || run === undefined) return yield* error;
+                    if (message === undefined) return yield* error;
+                    const { attempts } = yield* threads.getThreadRecords(
+                      effect.threadId,
+                      ["attempts"],
+                      {
+                        attemptIds: [turn.runAttemptId],
+                      },
+                    );
+                    const attempt = attempts.find((item) => item.id === turn.runAttemptId);
+                    if (attempt === undefined) return yield* error;
+                    // Unread-steer recovery may already have moved this message to another run.
+                    if (message.runId !== attempt.runId) return;
+                    const run = projection.runs.find((item) => item.id === attempt.runId);
+                    if (run === undefined) return yield* error;
                     // A turn can complete while Stop is in flight. Keep the source run so the
                     // orchestrator checks its Stop marker instead of treating this as a new send.
                     yield* threads
