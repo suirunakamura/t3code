@@ -165,10 +165,11 @@ const pendingBackgroundWork = (sql: SqlClient.SqlClient) => sql`
         WHERE (CASE WHEN json_valid(provider_thread.payload_json)
                THEN json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0
                ELSE 0 END)
-          -- Recovery skips deleted threads, so their pending tasks are never cleared.
+          -- A closed thread can still have a roster saved before it was archived or deleted.
           AND NOT EXISTS (
             SELECT 1 FROM orchestration_v2_projection_threads AS owner
-            WHERE owner.thread_id = provider_thread.thread_id AND owner.deleted_at IS NOT NULL
+            WHERE owner.thread_id = provider_thread.thread_id
+              AND (owner.deleted_at IS NOT NULL OR owner.archived_at IS NOT NULL)
           )
           AND EXISTS (
             SELECT 1 FROM json_each(
