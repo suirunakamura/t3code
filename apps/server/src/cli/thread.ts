@@ -88,7 +88,7 @@ export class ThreadServerUnreachableError extends Schema.TaggedError<ThreadServe
 
 export class ThreadToolFailedError extends Schema.TaggedError<ThreadToolFailedError>()(
   "ThreadToolFailedError",
-  { tool: Schema.String, detail: Schema.String },
+  { tool: Schema.String, detail: Schema.String, code: Schema.optional(Schema.String) },
 ) {
   override readonly [Runtime.errorReported] = false;
   override get message(): string {
@@ -201,11 +201,13 @@ const ThreadLaunchResult = Schema.Struct({
   runId: Schema.NullOr(RunId),
 });
 
-const toolFailureDetail = (result: typeof ToolResult.Type) => {
+const toolFailure = (result: typeof ToolResult.Type) => {
   const text = result.content?.find((part) => part.text !== undefined)?.text ?? "";
   return Option.match(decodeFailureText(text), {
-    onNone: () => text || "The tool call failed.",
-    onSome: (failure) => failure.message,
+    onNone: (): { detail: string; code?: string } => ({
+      detail: text || "The tool call failed.",
+    }),
+    onSome: (failure) => ({ detail: failure.message, code: failure.code }),
   });
 };
 
@@ -246,7 +248,7 @@ const makeThreadTools = (session: McpToolSession, origin: string) => {
       );
       const result = yield* decodeToolResult(raw).pipe(Effect.mapError(() => unexpected(tool)));
       if (result.isError === true) {
-        return yield* new ThreadToolFailedError({ tool, detail: toolFailureDetail(result) });
+        return yield* new ThreadToolFailedError({ tool, ...toolFailure(result) });
       }
       return yield* Schema.decodeUnknownEffect(schema)(result.structuredContent).pipe(
         Effect.mapError(() => unexpected(tool)),
@@ -1457,6 +1459,22 @@ const threadInterruptCommand = Command.make("interrupt", {
             { threadId, ...(flags.stop ? { stop: true } : {}) },
             OrchestratorMcpThreadInterruptResult,
           );
+          // Stop reports no_active_run also when interrupting the running turn
+          // failed (the server only logs that), so look before saying so.
+          if (flags.stop && result.status === "no_active_run") {
+            const { thread } = yield* tools.call(
+              "t3_thread_read",
+              { threadId, limit: 1, runLimit: 1 },
+              OrchestratorMcpThreadReadResult,
+            );
+            if (thread.activeRunId !== null) {
+              return yield* new ThreadToolFailedError({
+                tool: "t3_thread_interrupt",
+                code: "interrupt_failed",
+                detail: `Thread ${threadId} is still running ${thread.activeRunId}; it was not interrupted.`,
+              });
+            }
+          }
           yield* flags.json
             ? printJson(result)
             : Console.log(
@@ -1465,6 +1483,12 @@ const threadInterruptCommand = Command.make("interrupt", {
                   : "Nothing to interrupt.",
               );
         }),
+      ).pipe(
+        Effect.tapError((error) =>
+          flags.json && error._tag === "ThreadToolFailedError"
+            ? printJson({ threadId, status: "error", code: error.code, message: error.message })
+            : Effect.void,
+        ),
       );
     }).pipe(reportThreadErrors),
   ),

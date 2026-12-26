@@ -56,6 +56,6 @@ t3 thread list
 
 - Pass `--worktree <base-branch>`, `--title` / `--generate-title`, `--provider <id> --model <slug>`, `--option id=value` (e.g. `reasoningEffort=high` for Codex, `effort=high` for Claude), or `-` to read the prompt from stdin.
 - `--wait` prints the reply and exits `1` on failure/stop or `2` when waiting for user input. Add `--json` for structured output including the thread ID.
-- `t3 thread interrupt <thread>` interrupts the running turn, as the `t3_thread_interrupt` tool does. An idle thread is left as it is. `--stop` acts as the thread's Stop button: it also holds queued messages, ends pull request watches, and stops delegated tasks. Continue with `t3 thread send`.
+- `t3 thread interrupt <thread>` interrupts the running turn, as the `t3_thread_interrupt` tool does. An idle thread is left as it is. `--stop` acts as the thread's Stop button: it also holds queued messages, ends pull request watches, and stops delegated tasks. With `--json`, a refused or failed call prints `{threadId, status: "error", code, message}` and exits non-zero. Continue with `t3 thread send`.
 - `t3 thread configure` prints a thread's provider and model. With `--provider` and `--model` (and `--option`), it saves them right away, as the `t3_thread_configure` tool does. A running turn keeps its model, and the next turn uses the new one. A running turn blocks a provider change.
 - `t3 thread list` shows a thread that asked a question as `needs input`. `t3 thread send` answers that question instead of queuing a new turn.
