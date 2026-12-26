@@ -30,6 +30,19 @@ export const delegatedRunCap = (env: NodeJS.ProcessEnv) => {
   };
 };
 
+/**
+ * Host load above which autonomous turn starts stay pending. A threshold of 0 or less turns it
+ * off; an unset or unreadable value keeps the default, so a typo does not remove the protection.
+ */
+export const load1Defer = (env: NodeJS.ProcessEnv) => {
+  const configured = env.T3_OUTBOX_LOAD1_DEFER?.trim();
+  const parsed = configured ? Number(configured) : Number.NaN;
+  const threshold = Number.isFinite(parsed) ? parsed : 20;
+  if (threshold <= 0) return undefined;
+  const retryMs = Math.floor(positive(env.T3_OUTBOX_LOAD1_RETRY_MS, 5_000));
+  return { threshold, retryMs: Math.min(60_000, Math.max(1, retryMs)) };
+};
+
 // This builds a reusable stateful controller; it is not an Effect operation itself.
 // oxlint-disable-next-line effecttsgo/effect-fn-opportunity -- the returned effect shares one token bucket
 export const makeTurnAdmissionController = (env: NodeJS.ProcessEnv) => {
