@@ -515,19 +515,21 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           AND ${source === "manual" ? sql`NOT ${autonomousMessage}` : autonomousMessage}
       )
     )`;
-    // Only ordinary capacity limits yield to a queued user turn or release.
+    // A queued user turn has no outbox effect yet and needs the pending start to advance.
+    const queuedUserRun = sql`EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runs r
+      JOIN orchestration_v2_projection_messages m
+        ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+      WHERE r.thread_id = candidate.thread_id
+        AND r.status = 'queued'
+        AND COALESCE(json_extract(r.payload_json, '$.queueHeld'), 0) = 0
+        AND json_extract(m.payload_json, '$.createdBy') = 'user'
+        AND json_extract(m.payload_json, '$.scheduledTaskId') IS NULL
+    )`;
+    // Only ordinary capacity limits also yield to a pending release.
     const deferrableStart = sql`(
       ${turnStart("candidate", "autonomous")}
-      AND NOT EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_runs r
-        JOIN orchestration_v2_projection_messages m
-          ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
-        WHERE r.thread_id = candidate.thread_id
-          AND r.status = 'queued'
-          AND COALESCE(json_extract(r.payload_json, '$.queueHeld'), 0) = 0
-          AND json_extract(m.payload_json, '$.createdBy') = 'user'
-          AND json_extract(m.payload_json, '$.scheduledTaskId') IS NULL
-      )
+      AND NOT ${queuedUserRun}
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_v2_effect_outbox release
         WHERE release.thread_id = candidate.thread_id
@@ -582,7 +584,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       if (lane !== undefined && lane !== "turns") return sql`0`;
       // An explicit pause also takes precedence over the concurrency timeout.
       if (holds.some((hold) => hold.reason === "global_pause")) {
-        return turnStart("candidate", "autonomous");
+        return sql`(${turnStart("candidate", "autonomous")} AND NOT ${queuedUserRun})`;
       }
       if (holds.length > 0) return deferrableStart;
       if (maxConcurrentTurns <= 0) return sql`0`;
