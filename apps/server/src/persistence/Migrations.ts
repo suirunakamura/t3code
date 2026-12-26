@@ -473,6 +473,11 @@ const migrationEntries = [
   [162, "FourTimestampsRecording", () => import("./Migrations/162_FourTimestampsRecording.ts")],
   [163, "WorkflowStepAttempts", () => import("./Migrations/163_WorkflowStepAttempts.ts")],
   [164, "WorkflowWaitRecords", () => import("./Migrations/164_WorkflowWaitRecords.ts")],
+  [
+    165,
+    "ExcludeHedgeDelayFromWaitRecords",
+    () => import("./Migrations/165_ExcludeHedgeDelayFromWaitRecords.ts"),
+  ],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

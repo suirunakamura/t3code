@@ -475,6 +475,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           );
     const hostHolds = Effect.fnUntraced(function* (now: DateTime.Utc, lane?: EffectLane) {
       const holds: HostAdmissionHold[] = [];
+      if (lane === "titles") return holds;
+      const expiresAt = yield* globalPauseExpiry;
+      if (expiresAt > DateTime.toEpochMillis(now) / 1_000) {
+        holds.push({ reason: "global_pause", expiresAt });
+      }
       if (lane !== undefined && lane !== "turns") return holds;
       if (load1Threshold > 0) {
         const load1 = NodeOS.loadavg()[0] ?? 0;
@@ -484,10 +489,6 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       if (minFreeMemMb > 0) {
         const freeMemMb = NodeOS.freemem() / 1024 ** 2;
         if (freeMemMb < minFreeMemMb) holds.push({ reason: "memory", freeMemMb, minFreeMemMb });
-      }
-      const expiresAt = yield* globalPauseExpiry;
-      if (expiresAt > DateTime.toEpochMillis(now) / 1_000) {
-        holds.push({ reason: "global_pause", expiresAt });
       }
       return holds;
     });
@@ -504,19 +505,19 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         OR (recent.status IN ('succeeded', 'cancelled') AND recent.completed_at > ${cutoff})
       )
     `;
-    // Turn starts nobody typed: agents, workflows, the server and scheduled tasks. Stops, steers
-    // and a person's own turns are never held. A pending start blocks every later effect on its
-    // thread, so one with a person's turn or a release queued behind it is let through: order is
-    // kept and neither waits for admission. A held queue entry is not waiting to run.
-    const autonomousStart = sql`(
-      candidate.effect_type = 'provider-turn.start'
+    const turnStart = (alias: "candidate" | "active", source: "manual" | "autonomous") => sql`(
+      ${sql(alias)}.effect_type = 'provider-turn.start'
       AND EXISTS (
         SELECT 1 FROM orchestration_v2_projection_runs r
         JOIN orchestration_v2_projection_messages m
           ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
-        WHERE r.run_id = json_extract(candidate.payload_json, '$.runId')
-          AND ${autonomousMessage}
+        WHERE r.run_id = json_extract(${sql(alias)}.payload_json, '$.runId')
+          AND ${source === "manual" ? sql`NOT ${autonomousMessage}` : autonomousMessage}
       )
+    )`;
+    // Only ordinary capacity limits yield to a queued user turn or release.
+    const deferrableStart = sql`(
+      ${turnStart("candidate", "autonomous")}
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_v2_projection_runs r
         JOIN orchestration_v2_projection_messages m
@@ -579,9 +580,13 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       lane?: EffectLane,
     ) => {
       if (lane !== undefined && lane !== "turns") return sql`0`;
-      if (holds.length > 0) return autonomousStart;
+      // An explicit pause also takes precedence over the concurrency timeout.
+      if (holds.some((hold) => hold.reason === "global_pause")) {
+        return turnStart("candidate", "autonomous");
+      }
+      if (holds.length > 0) return deferrableStart;
       if (maxConcurrentTurns <= 0) return sql`0`;
-      return sql`(${concurrencyHold(now)} AND ${autonomousStart})`;
+      return sql`(${concurrencyHold(now)} AND ${deferrableStart})`;
     };
     const lastDeferLogAt = new Map<AdmissionHold["reason"], number>();
     if (runCap !== undefined) yield* Effect.logInfo("Delegated run cap is active", runCap);
@@ -670,6 +675,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     };
     // Retry backoff must block later effects so turns cannot race a pending rollback.
     const claimableCandidatePredicate = (
+      holds: ReadonlyArray<HostAdmissionHold>,
       availableBefore?: string,
       excludeRestartContinuations = false,
       lane?: EffectLane,
@@ -735,6 +741,22 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               OR (
                 active.status = 'pending'
                 AND active.rowid < candidate.rowid
+                -- During a pause only manual input and release/stop effects may pass a
+                -- paused start. Running effects and other pending predecessors still serialize.
+                AND ${
+                  holds.some((hold) => hold.reason === "global_pause")
+                    ? sql`NOT (
+                        ${turnStart("active", "autonomous")}
+                        AND (
+                          candidate.effect_type IN (
+                            'provider-session.detach', 'delegated-tasks.stop', 'terminal.cleanup',
+                            'provider-turn.interrupt', 'provider-turn.steer'
+                          )
+                          OR ${turnStart("candidate", "manual")}
+                        )
+                      )`
+                    : sql`1 = 1`
+                }
                 AND ${
                   excludeRestartContinuations
                     ? sql`active.effect_type != 'provider-runtime.continue'`
@@ -1016,10 +1038,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         function* ({ workerId, lane, excludeRestartContinuations = false, delegateFilter }) {
           const now = yield* DateTime.now;
           const nowIso = DateTime.formatIso(now);
-          const heldByAdmission = admissionHold(now, yield* hostHolds(now, lane), lane);
+          const host = yield* hostHolds(now, lane);
+          const heldByAdmission = admissionHold(now, host, lane);
           const eligible = sql`
             FROM orchestration_v2_effect_outbox AS candidate
-            WHERE ${claimableCandidatePredicate(nowIso, excludeRestartContinuations, lane, delegateFilter)}
+            WHERE ${claimableCandidatePredicate(host, nowIso, excludeRestartContinuations, lane, delegateFilter)}
               AND ${belowDelegatedRunCap(now)}
               AND NOT ${heldByAdmission}
               AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
@@ -1108,7 +1131,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             const held = yield* sql<{ readonly concurrency: number }>`
               SELECT (${concurrencyHold(now)}) AS concurrency
               FROM orchestration_v2_effect_outbox AS candidate
-              WHERE ${claimableCandidatePredicate(DateTime.formatIso(now), false, lane, delegateFilter)}
+              WHERE ${claimableCandidatePredicate(host, DateTime.formatIso(now), false, lane, delegateFilter)}
                 AND ${heldByAdmission}
               LIMIT 1
             `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
@@ -1136,7 +1159,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const rows = yield* sql<{ readonly available_at: string | null }>`
             SELECT candidate.available_at AS available_at
             FROM orchestration_v2_effect_outbox AS candidate
-            WHERE ${claimableCandidatePredicate(undefined, false, lane, delegateFilter)}
+            WHERE ${claimableCandidatePredicate(host, undefined, false, lane, delegateFilter)}
               AND ${belowDelegatedRunCap(now)}
               AND NOT ${heldByAdmission}
             ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id
