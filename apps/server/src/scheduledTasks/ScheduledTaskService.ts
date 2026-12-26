@@ -1490,14 +1490,6 @@ export const layer = Layer.effect(
             );
             return { task: active, threadId: null, dispatchFailed: false };
           }
-          // The gate can take long enough for a stop to begin.
-          const stoppedSince = yield* stopPolicyBlock(active.id);
-          if (stoppedSince !== null) {
-            if (active.schedule.type !== "once") {
-              yield* rescheduleMissedRun(active, startedAt, "stopped by operator", stoppedSince);
-            }
-            return { task: active, threadId: null, dispatchFailed: false };
-          }
         }
         // A pause or edit while the checks above awaited wins; the next poll reads the saved task.
         if (
@@ -1519,6 +1511,18 @@ export const layer = Layer.effect(
                     ? "The task was paused before this delivery ran."
                     : null;
           if (reason !== null) return yield* new WebhookDeliverySkipped({ reason });
+        }
+
+        // A stop can begin while the checks above await, so read it again right before starting.
+        const stoppedSince = webhook === undefined ? yield* stopPolicyBlock(active.id) : null;
+        if (stoppedSince !== null) {
+          if (trigger === "manual") {
+            return yield* taskError(stoppedSince, { taskId: active.id });
+          }
+          if (active.schedule.type !== "once") {
+            yield* rescheduleMissedRun(active, startedAt, "stopped by operator", stoppedSince);
+          }
+          return { task: active, threadId: null, dispatchFailed: false };
         }
 
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
