@@ -1316,12 +1316,14 @@ const pendingBackgroundTasksNeedStamps = (
   tasks.some(
     (task) =>
       task.runId === undefined ||
+      task.startedAt === undefined ||
       (task.needsUserAction === true && task.needsUserActionAt === undefined),
   );
 
 /**
  * Adapters resend whole rosters without runs, so a task keeps the run it first appeared under.
  * A wait that needs the user keeps the time it was marked, so a snooze outlasts later runs.
+ * A task also keeps the time it first appeared, so clients can tell a long wait from a new one.
  */
 function attributePendingBackgroundTasks(
   next: OrchestrationV2ProviderThread,
@@ -1344,9 +1346,13 @@ function attributePendingBackgroundTasks(
           : (task.needsUserActionAt ??
             (prior?.needsUserAction === true ? prior.needsUserActionAt : undefined) ??
             DateTime.formatIso(event.occurredAt));
+      const startedAt =
+        task.startedAt ??
+        (prior === undefined ? DateTime.formatIso(event.occurredAt) : prior.startedAt);
       return {
         ...task,
         ...(owner === undefined ? {} : { runId: owner }),
+        ...(startedAt === undefined ? {} : { startedAt }),
         ...(markedAt === undefined ? {} : { needsUserActionAt: markedAt }),
       };
     }),
@@ -3822,7 +3828,8 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
             }
             case "turn-item.updated": {
               const payloadJson =
-                encoded ?? (yield* encodeTurnItemPayload(yield* toolOutput.spillItem(event.payload)));
+                encoded ??
+                (yield* encodeTurnItemPayload(yield* toolOutput.spillItem(event.payload)));
               const updatedAt = yield* encodePayloadTimestamp(event.payload.updatedAt);
               const payload = encoded === undefined ? payloadJson : insertedPayload;
               const insert = sql`
