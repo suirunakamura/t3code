@@ -19,10 +19,20 @@ const stopPolicyPath = () =>
 const corrupt = (path: string, detail: string) =>
   `STOP_POLICY_CORRUPT: ${path}: ${detail}. Restore a valid stop_policy.json, then retry.`;
 
+const ISO_WITH_ZONE =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
 const expiresAtMillis = (value: unknown): number => {
   if (typeof value === "number") return value * 1000;
+  if (typeof value !== "string") return Number.NaN;
   // A time without a zone is ambiguous, so it counts as malformed.
-  return typeof value === "string" && /(?:Z|[+-]\d{2}:?\d{2})$/.test(value)
+  const parts = ISO_WITH_ZONE.exec(value);
+  if (parts === null) return Number.NaN;
+  const [year = 0, month = 0, day = 0, hour = 0] = parts.slice(1).map(Number);
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  // `Date.parse` rolls 30 February over to March; admission.py calls it malformed.
+  return days !== undefined && day >= 1 && day <= days && hour < 24
     ? Date.parse(value)
     : Number.NaN;
 };

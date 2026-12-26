@@ -1395,9 +1395,8 @@ export const layer = Layer.effect(
           return { task: active, threadId: null, dispatchFailed: false };
         }
         // An operator's stop holds back every trigger, explicit ones included.
-        const stopped = yield* stopPolicyBlock(active.id);
+        const stopped = webhook === undefined ? yield* stopPolicyBlock(active.id) : null;
         if (stopped !== null) {
-          if (webhook !== undefined) return yield* new WebhookDeliverySkipped({ reason: stopped });
           if (trigger === "manual") return yield* taskError(stopped, { taskId: active.id });
           // A one-time task has no later slot to move to: it stays due until the stop ends.
           if (active.schedule.type !== "once") {
@@ -3203,6 +3202,8 @@ export const layer = Layer.effect(
                 yield* remove;
                 continue;
               }
+              // Accepted payloads stay queued while stopped; a later tick sends them.
+              if ((yield* stopPolicyBlock(taskId)) !== null) return;
               const prepared = yield* Effect.gen(function* () {
                 // A running row was already sent, so recovery keeps the prompt it was sent with.
                 const current = entry.state === "dispatching" ? yield* findTask(taskId) : null;

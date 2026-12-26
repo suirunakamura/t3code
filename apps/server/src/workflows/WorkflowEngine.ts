@@ -403,7 +403,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             problem: `Run ${earlier.run_id} of ${name} was started by something else under this key, so it cannot be invoked. Give the invoke a key of its own.`,
           });
         }
-        if (earlier.ended_at === null) yield* handOver(earlier.run_id, dispatch(earlier));
+        if (earlier.ended_at === null && (yield* stopPolicyBlock(definition.name)) === null) {
+          yield* handOver(earlier.run_id, dispatch(earlier));
+        }
         return { runId: earlier.run_id };
       });
       const earlier = yield* store.runByKey(name, options.idempotencyKey);
@@ -421,9 +423,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           problem: `The run of ${name} under this key was skipped and has since been deleted, so it is not started again. Give the start a key of its own.`,
         });
       }
-      // Only new work is refused: a key that already names a run keeps its hand-off.
-      const stopped = earlier === undefined ? yield* stopPolicyBlock(definition.name) : null;
-      if (stopped !== null) return yield* new WorkflowInputError({ problem: stopped });
+      // New work is refused. A key that already names a run answers with it, handing nothing over.
+      const stopped = yield* stopPolicyBlock(definition.name);
+      if (stopped !== null) {
+        if (earlier !== undefined) return yield* other(earlier);
+        return yield* new WorkflowInputError({ problem: stopped });
+      }
       const payloadCodec = Schema.toCodecJson(definition.payload);
       const encode = Schema.encodeUnknownEffect(payloadCodec);
       const encoded = yield* encode(input).pipe(
@@ -935,6 +940,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     // No result may be a start cut off before the engine got it: once a process is enough,
     // but a dispatch that failed is tried again by the next sweep.
     if (Option.isNone(result) && !dispatched.has(row.run_id)) {
+      if ((yield* stopPolicyBlock(row.workflow)) !== null) return;
       if (yield* handOver(row.run_id, dispatch(row))) dispatched.add(row.run_id);
       return;
     }
