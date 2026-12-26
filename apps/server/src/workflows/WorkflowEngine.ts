@@ -427,7 +427,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       const stopped = yield* stopPolicyBlock(definition.name);
       if (stopped !== null) {
         if (earlier !== undefined) return yield* other(earlier);
-        return yield* new WorkflowInputError({ problem: stopped });
+        return yield* new WorkflowInputError({ problem: stopped, stopped: true });
       }
       const payloadCodec = Schema.toCodecJson(definition.payload);
       const encode = Schema.encodeUnknownEffect(payloadCodec);
@@ -688,21 +688,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     ),
                     Effect.catchTags({
                       WorkflowInputError: (error) =>
-                        stopPolicyBlock(definition.name).pipe(
-                          Effect.flatMap((stopped) =>
-                            // A stop is not a refusal of the item: failing here keeps the mark
-                            // before it, so a later look starts it.
-                            stopped !== null
-                              ? Effect.fail(error)
-                              : Effect.andThen(
-                                  Effect.sync(() => turnedDown.add(key)),
-                                  Effect.logWarning(
-                                    "A workflow turned down an item it was started on",
-                                    { trigger: id, item: entry.url, error },
-                                  ),
-                                ),
-                          ),
-                        ),
+                        // A stop is not a refusal of the item: failing here keeps the mark
+                        // before it, so a later look starts it.
+                        error.stopped
+                          ? Effect.fail(error)
+                          : Effect.andThen(
+                              Effect.sync(() => turnedDown.add(key)),
+                              Effect.logWarning(
+                                "A workflow turned down an item it was started on",
+                                {
+                                  trigger: id,
+                                  item: entry.url,
+                                  error,
+                                },
+                              ),
+                            ),
                     }),
                   );
                 }
@@ -825,13 +825,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           // A stopped workflow is busy, not a bad request, so the sender tries again.
           Effect.catchTags({
             WorkflowInputError: (error) =>
-              stopPolicyBlock(hook.workflow).pipe(
-                Effect.flatMap((stopped) =>
-                  Effect.fail(
-                    stopped === null ? error : new WorkflowHookBusyError({ hook: hook.name }),
-                  ),
-                ),
-              ),
+              Effect.fail(error.stopped ? new WorkflowHookBusyError({ hook: hook.name }) : error),
           }),
         ),
       );

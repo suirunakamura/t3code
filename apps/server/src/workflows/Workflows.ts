@@ -49,7 +49,11 @@ export class WorkflowRunNotFoundError extends Schema.TaggedError<WorkflowRunNotF
 
 export class WorkflowInputError extends Schema.TaggedError<WorkflowInputError>()(
   "WorkflowInputError",
-  { problem: Schema.String },
+  {
+    problem: Schema.String,
+    /** Set when the operator's stop refused the start, so it is not read as a bad request. */
+    stopped: Schema.optional(Schema.Boolean),
+  },
 ) {
   override get message(): string {
     return this.problem;
