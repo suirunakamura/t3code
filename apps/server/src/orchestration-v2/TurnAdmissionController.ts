@@ -14,6 +14,9 @@ const positive = (value: string | undefined, fallback: number): number => {
 const DEFAULT_MAX_ACTIVE_DELEGATED_RUNS = 6;
 const DEFAULT_DELEGATED_MAX_WAIT_MS = 600_000;
 
+const turnCapMaxWaitMs = (env: NodeJS.ProcessEnv) =>
+  positive(env.T3_ADMISSION_MAX_WAIT_MS, DEFAULT_DELEGATED_MAX_WAIT_MS);
+
 /**
  * Cap on delegated runs that execute at the same time. Set the max to 0 to turn it off.
  * Turns the user starts are never counted or held.
@@ -26,7 +29,7 @@ export const delegatedRunCap = (env: NodeJS.ProcessEnv) => {
   return {
     max,
     // A parent can wait for its child, so a full cap must still let one start through.
-    maxWaitMs: positive(env.T3_ADMISSION_MAX_WAIT_MS, DEFAULT_DELEGATED_MAX_WAIT_MS),
+    maxWaitMs: turnCapMaxWaitMs(env),
   };
 };
 
@@ -43,6 +46,7 @@ export const outboxAdmissionConfig = (env: NodeJS.ProcessEnv) => {
       maxConcurrentTurns > 0
         ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.floor(maxConcurrentTurns)))
         : 0,
+    maxWaitMs: turnCapMaxWaitMs(env),
     // macOS free pages exclude reclaimable memory. Reserve this floor for very low free memory.
     minFreeMemMb: finite(env.T3_OUTBOX_MIN_FREE_MEM_MB, 32),
     retryMs: Math.min(

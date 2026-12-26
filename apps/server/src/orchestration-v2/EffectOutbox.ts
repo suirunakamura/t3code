@@ -458,7 +458,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     const sql = yield* SqlClient.SqlClient;
     const environment = yield* HostProcess.Environment;
     const runCap = delegatedRunCap(environment);
-    const { load1Threshold, maxConcurrentTurns, minFreeMemMb, retryMs } =
+    const { load1Threshold, maxConcurrentTurns, maxWaitMs, minFreeMemMb, retryMs } =
       outboxAdmissionConfig(environment);
     const policyPath =
       environment.T3_OUTBOX_STOP_POLICY_PATH?.trim() ||
@@ -491,6 +491,19 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       }
       return holds;
     });
+    const autonomousMessage = sql`(
+      json_extract(m.payload_json, '$.createdBy') != 'user'
+      OR json_extract(m.payload_json, '$.scheduledTaskId') IS NOT NULL
+    )`;
+    const recentStartClaim = (cutoff: string) => sql`
+      recent.effect_type = 'provider-turn.start'
+      AND recent.attempt_count > 0
+      AND (
+        (recent.status IN ('running', 'pending', 'failed') AND recent.updated_at > ${cutoff})
+        -- The IN list repeats the prune index predicate so SQLite uses that index.
+        OR (recent.status IN ('succeeded', 'cancelled') AND recent.completed_at > ${cutoff})
+      )
+    `;
     // Turn starts nobody typed: agents, workflows, the server and scheduled tasks. Stops, steers
     // and a person's own turns are never held. A pending start blocks every later effect on its
     // thread, so one with a person's turn or a release queued behind it is let through: order is
@@ -502,10 +515,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         JOIN orchestration_v2_projection_messages m
           ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
         WHERE r.run_id = json_extract(candidate.payload_json, '$.runId')
-          AND (
-            json_extract(m.payload_json, '$.createdBy') != 'user'
-            OR json_extract(m.payload_json, '$.scheduledTaskId') IS NOT NULL
-          )
+          AND ${autonomousMessage}
       )
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_v2_projection_runs r
@@ -529,33 +539,50 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     )`;
     // Count reservations as soon as a worker claims startup. The claim UPDATE checks the cap
     // atomically, so multiple workers cannot claim the same remaining capacity.
-    const concurrencyHold =
-      maxConcurrentTurns > 0
-        ? sql`(
-            SELECT COUNT(*) FROM (
-              SELECT r.run_id FROM orchestration_v2_projection_runs r
-              WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-                AND (
-                  r.status = 'running'
-                  OR (r.status = 'starting' AND r.run_id IN (
-                    SELECT json_extract(claimed.payload_json, '$.runId')
-                    FROM orchestration_v2_effect_outbox claimed
-                    WHERE claimed.status = 'running'
-                      AND claimed.effect_type IN ('provider-turn.start', 'provider-turn.restart')
-                  ))
-                )
-              LIMIT ${maxConcurrentTurns}
-            )
-          ) >= ${maxConcurrentTurns}`
-        : sql`0`;
-    const admissionHold = (holds: ReadonlyArray<HostAdmissionHold>, lane?: EffectLane) =>
-      lane !== undefined && lane !== "turns"
-        ? sql`0`
-        : holds.length > 0
-          ? autonomousStart
-          : maxConcurrentTurns > 0
-            ? sql`(${concurrencyHold} AND ${autonomousStart})`
-            : sql`0`;
+    const concurrencyHold = (now: DateTime.Utc) => {
+      if (maxConcurrentTurns <= 0) return sql`0`;
+      const cutoff = DateTime.formatIso(DateTime.subtractDuration(now, Duration.millis(maxWaitMs)));
+      return sql`(
+        candidate.effect_id NOT LIKE 'effect:restart-%'
+        AND (
+          SELECT COUNT(*) FROM (
+            SELECT r.run_id FROM orchestration_v2_projection_runs r
+            WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+              AND (
+                r.status = 'running'
+                OR (r.status = 'starting' AND r.run_id IN (
+                  SELECT json_extract(claimed.payload_json, '$.runId')
+                  FROM orchestration_v2_effect_outbox claimed
+                  WHERE claimed.status = 'running'
+                    AND claimed.effect_type IN ('provider-turn.start', 'provider-turn.restart')
+                ))
+              )
+            LIMIT ${maxConcurrentTurns}
+          )
+        ) >= ${maxConcurrentTurns}
+        -- Let one overdue start through after a quiet window so parents can wait for children.
+        AND (candidate.created_at > ${cutoff} OR EXISTS (
+          SELECT 1 FROM orchestration_v2_effect_outbox recent
+          JOIN orchestration_v2_projection_runs r
+            ON r.run_id = json_extract(recent.payload_json, '$.runId')
+          JOIN orchestration_v2_projection_messages m
+            ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+          WHERE ${recentStartClaim(cutoff)}
+            AND recent.effect_id NOT LIKE 'effect:restart-%'
+            AND ${autonomousMessage}
+        ))
+      )`;
+    };
+    const admissionHold = (
+      now: DateTime.Utc,
+      holds: ReadonlyArray<HostAdmissionHold>,
+      lane?: EffectLane,
+    ) => {
+      if (lane !== undefined && lane !== "turns") return sql`0`;
+      if (holds.length > 0) return autonomousStart;
+      if (maxConcurrentTurns <= 0) return sql`0`;
+      return sql`(${concurrencyHold(now)} AND ${autonomousStart})`;
+    };
     const lastDeferLogAt = new Map<AdmissionHold["reason"], number>();
     if (runCap !== undefined) yield* Effect.logInfo("Delegated run cap is active", runCap);
     // A delegated start waits while `max` delegated runs are executing. If none was claimed for
@@ -607,14 +634,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             ON r.run_id = json_extract(recent.payload_json, '$.runId')
           JOIN orchestration_v2_projection_messages m
             ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
-          WHERE recent.effect_type = 'provider-turn.start'
-            -- A start that was claimed and then retried or failed still used up the window.
-            AND recent.attempt_count > 0
-            AND (
-              (recent.status IN ('running', 'pending', 'failed') AND recent.updated_at > ${cutoff})
-              -- The IN list repeats the prune index predicate so SQLite uses that index.
-              OR (recent.status IN ('succeeded', 'cancelled') AND recent.completed_at > ${cutoff})
-            )
+          WHERE ${recentStartClaim(cutoff)}
             AND json_extract(m.payload_json, '$.createdBy') != 'user'
             AND ${delegatedThread}
         )
@@ -996,7 +1016,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         function* ({ workerId, lane, excludeRestartContinuations = false, delegateFilter }) {
           const now = yield* DateTime.now;
           const nowIso = DateTime.formatIso(now);
-          const heldByAdmission = admissionHold(yield* hostHolds(now, lane), lane);
+          const heldByAdmission = admissionHold(now, yield* hostHolds(now, lane), lane);
           const eligible = sql`
             FROM orchestration_v2_effect_outbox AS candidate
             WHERE ${claimableCandidatePredicate(nowIso, excludeRestartContinuations, lane, delegateFilter)}
@@ -1078,7 +1098,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         function* ({ lane, delegateFilter }: ClaimOptions = {}) {
           const now = yield* DateTime.now;
           const host = yield* hostHolds(now, lane);
-          const heldByAdmission = admissionHold(host, lane);
+          const heldByAdmission = admissionHold(now, host, lane);
           // A held start is overdue, so without a later deadline idle workers would spin on it.
           let retryAt = Option.none<DateTime.Utc>();
           if (
@@ -1086,7 +1106,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             (host.length > 0 || maxConcurrentTurns > 0)
           ) {
             const held = yield* sql<{ readonly concurrency: number }>`
-              SELECT (${concurrencyHold}) AS concurrency
+              SELECT (${concurrencyHold(now)}) AS concurrency
               FROM orchestration_v2_effect_outbox AS candidate
               WHERE ${claimableCandidatePredicate(DateTime.formatIso(now), false, lane, delegateFilter)}
                 AND ${heldByAdmission}
