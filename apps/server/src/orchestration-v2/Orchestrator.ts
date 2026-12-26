@@ -15339,7 +15339,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     if (
       pendingItems.some((item) => item.runId === run.id && item.type === "run_interrupt_request") ||
-      (input.failed !== true && (yield* stopReachedRun(command, thread.id, run.id)))
+      // A finished run with background work may carry an earlier request; a live one is
+      // left as is, and the caller sees that it is still active.
+      (!(input.failed && !hasLiveRun({ runs: [run] })) &&
+        (yield* stopReachedRun(command, thread.id, run.id)))
     ) {
       return;
     }
@@ -15364,13 +15367,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nativeItemRef: null,
         parentItemId: null,
         ordinal: yield* nextTurnItemOrdinal({ thread, turnItems: pendingItems }),
-        status: input.failed ? "failed" : "completed",
+        status: "completed",
         title: input.failed ? "Interrupt failed" : "Interrupt requested",
         startedAt: now,
         completedAt: now,
         updatedAt: now,
         type: "run_interrupt_request",
         message: command.reason ?? RUN_STOPPED_BY_USER_REASON,
+        ...(input.failed ? { interruptFailed: true } : {}),
       },
     });
   });

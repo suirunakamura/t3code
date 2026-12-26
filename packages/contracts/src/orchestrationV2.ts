@@ -2337,6 +2337,8 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       message: Schema.String,
       /** Set when the provider did not confirm the stop in time; clients then offer Force stop. */
       unresponsiveAt: Schema.optionalKey(timestamp),
+      /** Set when Stop could not interrupt the run; the request still ends it for late tool calls. */
+      interruptFailed: Schema.optionalKey(Schema.Boolean),
     }),
     Schema.Struct({
       ...base,

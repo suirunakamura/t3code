@@ -4449,13 +4449,21 @@ const make = Effect.gen(function* () {
               event.payload.type === "run_interrupt_request" &&
               event.payload.providerTurnId !== null),
         )?.event.runId;
-        // From this command's own events too, so a retry does not judge a later run.
-        const failed = stopped.storedEvents.some(
+        // A failed interrupt is only logged by the orchestrator. Its own events record it
+        // for retries; a first attempt also reads the runs, since a run without a provider
+        // thread gets no record. Silent runs are missing from thread shells.
+        let failed = stopped.storedEvents.some(
           ({ event }) =>
             event.type === "turn-item.updated" &&
             event.payload.type === "run_interrupt_request" &&
-            event.payload.status === "failed",
+            event.payload.interruptFailed === true,
         );
+        if (!failed && interrupted === undefined && stopped.replayed !== true) {
+          const { runs } = yield* loadThreadRecords(input.threadId, ["runs"], {
+            runStatuses: ["preparing", "starting", "running"],
+          });
+          failed = runs.length > 0;
+        }
         if (failed) {
           return yield* failure(
             "orchestration_error",
