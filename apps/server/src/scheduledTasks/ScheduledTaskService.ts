@@ -167,6 +167,12 @@ class WebhookDeliverySkipped extends Schema.TaggedError<WebhookDeliverySkipped>(
   { reason: Schema.String },
 ) {}
 
+/** An operator's stop began before this delivery started; it is sent after the stop ends. */
+class WebhookDeliveryStopped extends Schema.TaggedError<WebhookDeliveryStopped>()(
+  "WebhookDeliveryStopped",
+  {},
+) {}
+
 interface RateWindow {
   readonly accepted: ReadonlyArray<{ readonly at: number }>;
   readonly rejectedLogged: boolean;
@@ -1447,6 +1453,8 @@ export const layer = Layer.effect(
             // A steering task sends the waiting copy now instead of adding a second one.
             const steered =
               promotes &&
+              // The lookups above await, so a stop may have begun since the first check.
+              (yield* stopPolicyBlock(active.id)) === null &&
               (yield* threadManagement
                 .steerQueuedRun({
                   threadId,
@@ -1491,9 +1499,19 @@ export const layer = Layer.effect(
             return { task: active, threadId: null, dispatchFailed: false };
           }
         }
+        // Finding the folder can take a while, so it happens before the last checks, not
+        // between them and the launch. A failure is still recorded as a failed dispatch.
+        const freshWorkspace =
+          active.threadId === null
+            ? yield* Effect.exit(
+                resolveWorkspaceStrategy(active.projectId, active.workspaceStrategy),
+              )
+            : undefined;
         // A pause or edit while the checks above awaited wins; the next poll reads the saved task.
         if (
-          (checksQueuedRun || (trigger === "scheduled" && active.gateScript !== undefined)) &&
+          (checksQueuedRun ||
+            (trigger === "scheduled" &&
+              (active.gateScript !== undefined || freshWorkspace !== undefined))) &&
           (yield* findTask(active.id))?.updatedAt !== active.updatedAt
         ) {
           return { task: active, threadId: null, dispatchFailed: false };
@@ -1514,8 +1532,9 @@ export const layer = Layer.effect(
         }
 
         // A stop can begin while the checks above await, so read it again right before starting.
-        const stoppedSince = webhook === undefined ? yield* stopPolicyBlock(active.id) : null;
+        const stoppedSince = yield* stopPolicyBlock(active.id);
         if (stoppedSince !== null) {
+          if (webhook !== undefined) return yield* new WebhookDeliveryStopped();
           if (trigger === "manual") {
             return yield* taskError(stoppedSince, { taskId: active.id });
           }
@@ -1597,7 +1616,11 @@ export const layer = Layer.effect(
         const result =
           boundThreadId === null
             ? yield* Effect.exit(
-                resolveWorkspaceStrategy(active.projectId, active.workspaceStrategy).pipe(
+                Effect.suspend(
+                  () =>
+                    freshWorkspace ??
+                    Effect.die("The workspace was not resolved for a new thread."),
+                ).pipe(
                   Effect.flatMap((workspaceStrategy) =>
                     threadLaunch.launch({
                       commandId,
@@ -2708,6 +2731,10 @@ export const layer = Layer.effect(
             ),
         }),
         Effect.as(true),
+        // Nothing was started or recorded, so the caller keeps the delivery and tries later.
+        Effect.catchTags({
+          WebhookDeliveryStopped: () => Effect.succeed("stopped" as const),
+        }),
         // Dispatch success owns the replay key even if later bookkeeping fails.
         Effect.catchCause((cause) =>
           Effect.gen(function* () {
@@ -3164,6 +3191,7 @@ export const layer = Layer.effect(
           }).pipe(Effect.interruptible);
           yield* waitWhileStopped.pipe(
             Effect.andThen(runWebhookDelivery(task, deliveryId, rendered.prompt)),
+            Effect.repeat({ while: (sent) => sent === "stopped" }),
             permit.withPermits(1),
             Effect.ensuring(release),
             // A relay-delivered webhook is traced to the relay; the run it starts is local work
@@ -3269,7 +3297,8 @@ export const layer = Layer.effect(
                 if (taskJson !== null)
                   yield* sql`UPDATE scheduled_task_webhook_pending SET task_json = ${taskJson} WHERE delivery_id = ${entry.delivery_id}`;
                 yield* sql`UPDATE scheduled_task_webhook_deliveries SET outcome = 'accepted', error = NULL, rendered_prompt = ${loggedWebhookPrompt(rendered.prompt)}, missing_fields_json = ${encodeMissingFieldsJson(rendered.missing)} WHERE delivery_id = ${entry.delivery_id}`;
-                if (!(yield* runWebhookDelivery(task, entry.delivery_id, rendered.prompt))) return;
+                if ((yield* runWebhookDelivery(task, entry.delivery_id, rendered.prompt)) !== true)
+                  return;
               }
               yield* remove;
             }
