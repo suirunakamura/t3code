@@ -6522,6 +6522,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.provider-switched" as const;
       }
     })();
+    if (command.type === "thread.archive" || command.type === "thread.settle") {
+      // Closing detaches the sessions that could report task completion. Emit these updates
+      // first because each can select a provider thread, and the lifecycle event restores
+      // the original activeProviderThreadId, including null.
+      const { providerThreads } = yield* projectionStore
+        .getThreadRecords(command.threadId, ["providerThreads"])
+        .pipe(mapDispatchError(command));
+      const emitEvent = emit(events, command);
+      for (const providerThread of providerThreads) {
+        if (
+          providerThread.appThreadId !== command.threadId ||
+          (providerThread.pendingBackgroundTasks?.length ?? 0) === 0
+        ) {
+          continue;
+        }
+        yield* emitEvent({
+          type: "provider-thread.updated",
+          threadId: command.threadId,
+          driver: providerThread.driver,
+          providerInstanceId: providerThread.providerInstanceId,
+          occurredAt: now,
+          payload: { ...providerThread, pendingBackgroundTasks: [], updatedAt: now },
+        });
+      }
+    }
     yield* emit(
       events,
       command,
@@ -6742,24 +6767,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (command.type === "thread.archive" || command.type === "thread.settle") {
       yield* closePendingLinkRequests({ command, events, threadId: command.threadId, now });
-
-      // The session being detached may never send another roster update. Older provider
-      // threads can still hold tasks even when the current provider permits settlement.
-      const { providerThreads } = yield* projectionStore
-        .getThreadRecords(command.threadId, ["providerThreads"])
-        .pipe(mapDispatchError(command));
-      const emitEvent = emit(events, command);
-      for (const providerThread of providerThreads) {
-        if ((providerThread.pendingBackgroundTasks?.length ?? 0) === 0) continue;
-        yield* emitEvent({
-          type: "provider-thread.updated",
-          threadId: command.threadId,
-          driver: providerThread.driver,
-          providerInstanceId: providerThread.providerInstanceId,
-          occurredAt: now,
-          payload: { ...providerThread, pendingBackgroundTasks: [], updatedAt: now },
-        });
-      }
     }
 
     if (liveSessions.length > 0) {
