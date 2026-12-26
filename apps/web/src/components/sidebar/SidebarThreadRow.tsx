@@ -24,6 +24,7 @@ import {
   resolveSettledThreadTimestamp,
   resolveThreadActivityTimestamp,
 } from "@t3tools/client-runtime/state/thread-sort";
+import { presentPendingBackgroundWork } from "@t3tools/client-runtime/state/thread-execution";
 import { type EnvironmentThreadSearchMatch } from "@t3tools/client-runtime/state/thread-search";
 import {
   formatWorkingDurationLabel,
@@ -365,6 +366,7 @@ function SidebarThreadTooltip({
   const supportsMultiplePullRequests = useSupportsMultiplePullRequests(thread.environmentId);
   const gt = useGT();
   const m = useMessages();
+  const backgroundWork = presentPendingBackgroundWork(thread.pendingBackgroundTasks ?? [], m);
   return (
     <>
       <ThreadHoverCard
@@ -425,6 +427,21 @@ function SidebarThreadTooltip({
           </div>
         ) : null}
         <SidebarThreadHostPressureLine environmentId={thread.environmentId} threadId={thread.id} />
+        {backgroundWork ? (
+          <div className="flex min-w-0 items-start gap-2">
+            <ClockIcon aria-hidden className="mt-0.5 size-3 shrink-0 stroke-muted-foreground" />
+            <div className="min-w-0 flex-1 wrap-break-word text-foreground/75">
+              <div className="line-clamp-3">{backgroundWork.title}</div>
+              {backgroundWork.items.length > 1
+                ? backgroundWork.items.map((item) => (
+                    <div key={item.taskId} className="truncate text-muted-foreground">
+                      {item.label}
+                    </div>
+                  ))
+                : null}
+            </div>
+          </div>
+        ) : null}
         {branchMismatch ? (
           <div className="flex min-w-0 items-start gap-2 text-warning">
             <CircleAlertIcon aria-hidden className="mt-0.5 size-3 shrink-0 stroke-current" />
@@ -852,24 +869,47 @@ export function resolveSidebarThreadStatus(
 export function ThreadTopStatusLabel(props: {
   topStatus: NonNullable<ReturnType<typeof resolveSidebarThreadStatus>["topStatus"]>;
   status: ThreadListStatus;
-  thread: Pick<SidebarThreadSummary, "environmentId" | "latestRun" | "runtime">;
+  thread: Pick<
+    SidebarThreadSummary,
+    "environmentId" | "latestRun" | "runtime" | "pendingBackgroundTasks"
+  >;
+  /** Narrow slots size or hide the waiting label; the icon and duration always show. */
+  waitingLabelClassName?: string | undefined;
 }) {
   const { topStatus, status, thread } = props;
+  const messages = useMessages();
+  const waitingTasks = status === "waiting" ? (thread.pendingBackgroundTasks ?? []) : [];
+  const waitingWork = presentPendingBackgroundWork(waitingTasks, messages);
+  // The oldest task shows a stall best. A task stored before tasks carried a start is at least as
+  // old as the run's end, so it keeps a newer task from making the wait look short.
+  const completedAt = thread.latestRun?.completedAt ?? null;
+  const hasUndatedTask = waitingTasks.some((task) => task.startedAt === undefined);
+  const waitingSince =
+    [
+      ...waitingTasks.flatMap((task) => (task.startedAt === undefined ? [] : [task.startedAt])),
+      ...(hasUndatedTask && completedAt !== null ? [completedAt] : []),
+    ].sort()[0] ?? completedAt;
   const durationStart =
     status === "preparing" || status === "working"
       ? resolveWorkingStartedAt(thread)
       : status === "waiting"
-        ? (thread.latestRun?.completedAt ?? null)
+        ? waitingSince
         : null;
   return (
-    <span className={cn("inline-flex items-center gap-1 font-medium", topStatus.className)}>
+    <span className={cn("inline-flex min-w-0 items-center gap-1 font-medium", topStatus.className)}>
       <TopStatusIcon icon={topStatus.icon} />
       {/* Not a live region: a collapsed sidebar is inert, so
           BackgroundThreadAnnouncer and the open thread's
           timeline speak status changes instead. */}
-      {topStatus.label}
+      {waitingWork === null ? (
+        topStatus.label
+      ) : (
+        <span className={cn("max-w-24 truncate", props.waitingLabelClassName)}>
+          {waitingWork.title}
+        </span>
+      )}
       {durationStart !== null ? (
-        <span aria-hidden>
+        <span aria-hidden className="shrink-0">
           <WorkingDuration environmentId={thread.environmentId} startedAt={durationStart} />
         </span>
       ) : null}
@@ -1968,7 +2008,7 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                   ? "flex flex-col justify-center px-2.5 py-1.5"
                   : "flex h-9 items-center gap-2.5 px-2.5",
                 // Lines titles up with the folder name, past its chevron and icon.
-                outline ? "ps-3" : inFolder && "ps-9",
+                outline ? "ps-3" : inFolder && "@container/folder-row ps-9",
               )}
               onClick={handleClick}
               onPointerEnter={intentPrefetch.onPointerEnter}
@@ -2052,6 +2092,17 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
                       {/* The clock tells a wake time from an age at a glance. */}
                       <AlarmClockIcon aria-hidden className="size-3" />
                       <SnoozeWakeLabel snoozedUntil={props.snoozedUntil} />
+                    </span>
+                  ) : inFolder && !outline && status === "waiting" && topStatus ? (
+                    <span className="text-xs">
+                      {/* The label grows only with room to spare beside the thread's name, and
+                          a narrow row drops it; the hover card lists the work. */}
+                      <ThreadTopStatusLabel
+                        topStatus={topStatus}
+                        status={status}
+                        thread={thread}
+                        waitingLabelClassName="hidden max-w-[min(6rem,calc(100cqw-150px))] @min-[180px]/folder-row:block"
+                      />
                     </span>
                   ) : (inFolder || isWokeStatus) && topStatus ? (
                     // Folder rows have no status line, so the status takes the time slot.
