@@ -48,18 +48,17 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
 
 const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecutionError);
 
-/** `Cause.pretty` names the wrapper only; this names what it wraps. */
+/**
+ * The type names a failure wraps. Messages are left out: an inner provider error can carry
+ * response text or credentials.
+ */
 function causeChain(cause: Cause.Cause<unknown>): string {
   const parts: Array<string> = [];
   let next: unknown = Cause.squash(cause);
   for (let depth = 0; depth < 8 && typeof next === "object" && next !== null; depth++) {
-    const { _tag, name, message, cause: inner } = next as Record<string, unknown>;
+    const { _tag, name, cause: inner } = next as Record<string, unknown>;
     const label = typeof _tag === "string" ? _tag : typeof name === "string" ? name : "Error";
-    parts.push(
-      typeof message === "string" && message.length > 0
-        ? `${label}: ${message.slice(0, 300)}`
-        : label,
-    );
+    parts.push(/^[\w.-]{1,80}$/u.test(label) ? label : "Error");
     next = inner;
   }
   return parts.join(" <- ");
