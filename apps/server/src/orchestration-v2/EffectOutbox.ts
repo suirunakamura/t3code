@@ -1136,7 +1136,16 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const rankStarts =
             (lane === undefined || lane === "turns") &&
             (maxConcurrentTurns > 0 || runCap !== undefined);
-          const first = sql`ORDER BY ${rankStarts ? sql`${newAutonomousStart},` : sql``} candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
+          // A start that has waited out the window stops yielding, so a steady stream of resends
+          // and parent wakes cannot starve it.
+          const overdueCutoff = DateTime.formatIso(
+            DateTime.subtractDuration(
+              now,
+              Duration.millis(Math.max(maxWaitMs, runCap?.maxWaitMs ?? 0)),
+            ),
+          );
+          const yieldsSlot = sql`(${newAutonomousStart} AND candidate.created_at > ${overdueCutoff})`;
+          const first = sql`ORDER BY ${rankStarts ? sql`${yieldsSlot},` : sql``} candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
           const demoteDeletedThreadCleanup = lane === undefined || lane === "housekeeping";
           const deletedThreadCleanup = sql`
             candidate.effect_type IN (
