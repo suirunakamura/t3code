@@ -2909,7 +2909,7 @@ export const layer = Layer.effect(
           if (schedule.dedupe === undefined && (yield* stopPolicyBlock(task.id)) !== null) {
             yield* log("disabled");
             yield* observe("disabled");
-            return { _tag: "disabled" as const };
+            return yield* releaseClaim({ _tag: "disabled" as const });
           }
           const signature = schedule.signature;
           if (signature !== null) {
@@ -3141,7 +3141,15 @@ export const layer = Layer.effect(
           }
           yield* observe("accepted");
           const permit = yield* webhookPermit(task.id);
-          yield* runWebhookDelivery(task, deliveryId, rendered.prompt).pipe(
+          // A delivery that waited for its turn must not start a run after a stop
+          // began. It is held here until the stop is lifted.
+          const waitWhileStopped = Effect.gen(function* () {
+            while ((yield* stopPolicyBlock(task.id)) !== null) {
+              yield* Effect.sleep("30 seconds");
+            }
+          }).pipe(Effect.interruptible);
+          yield* waitWhileStopped.pipe(
+            Effect.andThen(runWebhookDelivery(task, deliveryId, rendered.prompt)),
             permit.withPermits(1),
             Effect.ensuring(release),
             // A relay-delivered webhook is traced to the relay; the run it starts is local work
