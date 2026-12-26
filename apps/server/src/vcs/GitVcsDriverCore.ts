@@ -9924,6 +9924,52 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   });
 
+  const checkWorktreeSpace = Effect.fn("checkWorktreeSpace")(function* (
+    cwd: string,
+    destination: string,
+  ) {
+    const configured = (yield* HostProcess.Environment).T3_WORKTREE_MIN_DISK_GB?.trim();
+    const value = Number(configured || "20");
+    const minimumGiB = Number.isFinite(value) && value >= 0 ? value : 20;
+    if (minimumGiB === 0) return;
+
+    const error = (detail: string, cause?: unknown) =>
+      new GitCommandError({
+        operation: "GitVcsDriver.createWorktree",
+        command: "statfs",
+        cwd,
+        detail,
+        cause,
+      });
+    const freeGiB = yield* Effect.tryPromise({
+      try: async () => {
+        // Git can create multiple missing directories. Probe the nearest existing ancestor.
+        let dir = destination;
+        for (;;) {
+          try {
+            const { bavail, bsize } = await NodeFS.promises.statfs(dir);
+            return (bavail * bsize) / 1024 ** 3;
+          } catch (cause) {
+            const parent = path.dirname(dir);
+            if (
+              parent === dir ||
+              !(cause instanceof Error && "code" in cause && cause.code === "ENOENT")
+            ) {
+              throw cause;
+            }
+            dir = parent;
+          }
+        }
+      },
+      catch: (cause) => error(`Cannot verify free disk space for worktree "${destination}".`, cause),
+    });
+    if (freeGiB < minimumGiB) {
+      return yield* error(
+        `Cannot create worktree "${destination}": ${freeGiB.toFixed(2)} GiB available, ${minimumGiB} GiB required by T3_WORKTREE_MIN_DISK_GB.`,
+      );
+    }
+  });
+
   const createWorktree = Effect.fn("createWorktree")(function* (
     input: VcsCreateWorktreeInput,
     options: GitVcsDriver.CreateWorktreeOptions | undefined,
@@ -10047,6 +10093,21 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const worktreePath = yield* withWorktreeCreationLock(
       `${yield* resolveCommonDir}\0${targetBranch}`,
       Effect.gen(function* () {
+        // Later steps run git inside the worktree, so resolve a relative path the way
+        // worktree add does.
+        let worktreePath = path.resolve(input.cwd, rawWorktreePath);
+        if (input.path == null) {
+          // The name is stable per branch, so a folder left by an earlier worktree must not block it.
+          const basePath = worktreePath;
+          for (
+            let suffix = 2;
+            yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => false));
+            suffix++
+          ) {
+            worktreePath = `${basePath}-${suffix}`;
+          }
+        }
+        yield* checkWorktreeSpace(input.cwd, worktreePath);
         if (newRefName) {
           // Kept apart from the checkout so the shared-config lock only covers the tracking write.
           yield* createBranchAt(
@@ -10062,20 +10123,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             Effect.andThen(progress?.onBranchCreated?.() ?? Effect.void),
             Effect.uninterruptible,
           );
-        }
-        // Later steps run git inside the worktree, so resolve a relative path the way
-        // worktree add does.
-        let worktreePath = path.resolve(input.cwd, rawWorktreePath);
-        if (input.path == null) {
-          // The name is stable per branch, so a folder left by an earlier worktree must not block it.
-          const basePath = worktreePath;
-          for (
-            let suffix = 2;
-            yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => false));
-            suffix++
-          ) {
-            worktreePath = `${basePath}-${suffix}`;
-          }
         }
         const stockCheckout = executeGitWithStableDiagnostics(
           "GitVcsDriver.createWorktree",
