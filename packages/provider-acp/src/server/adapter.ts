@@ -371,7 +371,33 @@ class AcpModelSelectionError extends Schema.TaggedError<AcpModelSelectionError>(
   }
 }
 
+/**
+ * Raised when T3 refuses a model because the session's model list does not have
+ * it. The agent was not asked, so this is not the agent's refusal.
+ */
+class AcpModelNotListedError extends Schema.TaggedError<AcpModelNotListedError>()(
+  "AcpModelNotListedError",
+  {
+    model: Schema.String,
+    listedCount: Schema.Number,
+    cause: Schema.Defect(),
+  },
+) {
+  override get message(): string {
+    return `T3 did not send the model "${this.model}": it is not among the ${this.listedCount} models this session lists. Choose a listed model, or retry in a new session.`;
+  }
+}
+
+/** The list size T3 checked against, when the error is T3's own refusal. */
+function t3ModelListCount(error: EffectAcpErrors.AcpError): number | undefined {
+  if (error._tag !== "AcpRequestError") return undefined;
+  const list = (error.data as { t3ModelList?: { listedCount?: unknown } } | null | undefined)
+    ?.t3ModelList;
+  return typeof list?.listedCount === "number" ? list.listedCount : undefined;
+}
+
 const isAcpModelSelectionError = Schema.is(AcpModelSelectionError);
+const isAcpModelNotListedError = Schema.is(AcpModelNotListedError);
 const isProviderCompactionUnsupportedError = Schema.is(
   ProviderAdapter.ProviderCompactionUnsupportedError,
 );
@@ -382,7 +408,9 @@ const isProviderCompactionUnsupportedError = Schema.is(
  * server keeps its recovery for them.
  */
 const refusedWithSessionIntact = (cause: unknown) =>
-  isAcpModelSelectionError(cause) || isProviderCompactionUnsupportedError(cause);
+  isAcpModelSelectionError(cause) ||
+  isAcpModelNotListedError(cause) ||
+  isProviderCompactionUnsupportedError(cause);
 
 /** A prompt-steered turn spans several prompts, each reporting its own usage. */
 function addAcpUsage(
@@ -2166,6 +2194,8 @@ interface ActiveAcpTurn {
   outcomeResumed: boolean;
   /** Clock millis just before `session/prompt` was handed to the runtime. */
   promptSentAt: number | null;
+  /** The first agent output of this turn has been logged. */
+  firstResponseLogged: boolean;
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
   promptUsage: EffectAcpSchema.Usage | undefined;
@@ -8307,6 +8337,22 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             (yield* Ref.get(stoppedRunQuarantine))
           )
             return;
+          if (
+            context !== null &&
+            !context.firstResponseLogged &&
+            context.promptSentAt !== null &&
+            context.nativeThreadId === notification.sessionId &&
+            acpRootSessionUpdateIngestsOutput(notification)
+          ) {
+            context.firstResponseLogged = true;
+            yield* Effect.logInfo("orchestration-v2.turn-trace", {
+              stage: "first-response",
+              runId: context.input.runId,
+              attemptId: context.input.attemptId,
+              update: update.sessionUpdate,
+              sinceSendMs: (yield* Clock.currentTimeMillis) - context.promptSentAt,
+            });
+          }
           yield* projectExtractedContextUsage(notification, true);
           if (yield* projectAgentTerminalUpdate(notification, context)) return;
           if (yield* projectDetachedBackgroundCommand(notification, context)) return;
@@ -10802,13 +10848,14 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             return;
           const option = findModelConfigOption(yield* runtime.getConfigOptions);
           const models = (yield* Ref.get(activeSessionSetup))?.sessionSetupResult.models;
-          const available =
+          const listed =
             option?.type === "select"
-              ? flattenSelectChoices(option.options).some((choice) => choice.value === model)
-              : models?.availableModels.some((choice) => choice.modelId === model);
-          if (available === false) {
-            return yield* new AcpModelSelectionError({
+              ? flattenSelectChoices(option.options).map((choice) => choice.value)
+              : models?.availableModels.map((choice) => choice.modelId);
+          if (listed !== undefined && !listed.includes(model)) {
+            return yield* new AcpModelNotListedError({
               model: modelSelection.model,
+              listedCount: listed.length,
               cause: EffectAcpErrors.AcpRequestError.invalidParams(
                 "The requested model is not available in this session.",
               ),
@@ -10828,10 +10875,17 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           // raises the same code when the session's model option does not offer
           // it. Other failures, such as sign-in or a lost connection, keep their
           // own error.
-          const rejectedModel = (error: EffectAcpErrors.AcpError) =>
-            error._tag === "AcpRequestError" && error.code === -32602
+          const rejectedModel = (error: EffectAcpErrors.AcpError) => {
+            if (error._tag !== "AcpRequestError" || error.code !== -32602) return error;
+            const listedCount = t3ModelListCount(error);
+            return listedCount === undefined
               ? new AcpModelSelectionError({ model: modelSelection.model, cause: error })
-              : error;
+              : new AcpModelNotListedError({
+                  model: modelSelection.model,
+                  listedCount,
+                  cause: error,
+                });
+          };
           const recordAppliedModel = (applied: string) =>
             Ref.update(activeSessionSetup, (setup) => {
               const models = setup?.sessionSetupResult.models;
@@ -11377,6 +11431,18 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const threadDisposition = options?.threadDisposition ?? "reusable";
           context.finalizedStatus = settledStatus;
           context.finalized = true;
+          yield* Effect.logInfo("orchestration-v2.turn-trace", {
+            stage: "ended",
+            runId: context.input.runId,
+            attemptId: context.input.attemptId,
+            status: settledStatus,
+            failureClass: failure?.class,
+            answered: context.firstResponseLogged,
+            sinceSendMs:
+              context.promptSentAt === null
+                ? undefined
+                : (yield* Clock.currentTimeMillis) - context.promptSentAt,
+          });
           yield* cancelUnsettledReplyVerification(context);
           const watchdog = context.inactivityWatchdog;
           context.inactivityWatchdog = undefined;
@@ -12942,6 +13008,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               promptSequence: 0,
               outcomeResumed: false,
               promptSentAt: null,
+              firstResponseLogged: false,
               promptStarted,
               promptUsage: undefined,
               backgroundFinalizeGeneration: 0,
@@ -13157,6 +13224,13 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               released: context.foregroundIdle,
             };
             context.promptSentAt = yield* Clock.currentTimeMillis;
+            yield* Effect.logInfo("orchestration-v2.turn-trace", {
+              stage: "prompt-send",
+              runId: context.input.runId,
+              attemptId: context.input.attemptId,
+              threadId: context.input.threadId,
+              model: turnInput.modelSelection.model,
+            });
             if (promptInactivityTimeoutMillis !== undefined) {
               context.lastBackgroundProgressTokens = (yield* readPromptBackgroundActivity(
                 requestedSessionId,

@@ -3954,7 +3954,7 @@ const layerWsRpc = (
             workflows.resume(input.runId).pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsCancel]: (input) =>
             workflows
-              .cancel(input.runId, input.reason)
+              .cancel(input.runId, input.reason ?? "cancelled from the app or CLI, no reason given")
               .pipe(Effect.mapError(toWorkflowRequestError)),
           [WS_METHODS.workflowsGetDefinition]: (_input) => workflowDefinitions.read,
           [WS_METHODS.workflowsSaveDefinition]: (input) =>
