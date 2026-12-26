@@ -8034,13 +8034,36 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             nativeThreadId,
           );
           const tasks: OrchestrationV2PendingBackgroundTask[] = [];
-          const held =
-            heldTurnNotificationsByNativeThread.get(nativeThreadId)?.tasks.values() ?? [];
-          for (const task of [...(previous?.pendingBackgroundTasks ?? []), ...held]) {
+          const held = heldTurnNotificationsByNativeThread.get(nativeThreadId)?.tasks;
+          const buffered = (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [];
+          const bufferedTaskIds = new Set(
+            buffered.flatMap((entry) =>
+              entry.type === "system" && entry.subtype === "task_notification"
+                ? [entry.task_id]
+                : [],
+            ),
+          );
+          const lastKnown = yield* Ref.get(lastKnownOpaqueTasks);
+          for (const task of [
+            ...(previous?.pendingBackgroundTasks ?? []),
+            ...(held?.values() ?? []),
+          ]) {
+            if (tasks.some((owed) => owed.taskId === task.taskId) || roster.has(task.taskId)) {
+              continue;
+            }
+            // An empty roster can arrive before the SDK notification. The attribution entry
+            // survives that gap and is consumed when the notification is handled.
+            const awaitingNotification =
+              lastKnown.has(task.taskId) &&
+              (yield* isWakeEligibleOpaqueBackgroundTaskOnNativeThread(
+                nativeThreadId,
+                task.taskId,
+              ));
             if (
-              !tasks.some((owed) => owed.taskId === task.taskId) &&
-              !roster.has(task.taskId) &&
-              (yield* isKnownOpaqueBackgroundTaskOnNativeThread(nativeThreadId, task.taskId))
+              held?.has(task.taskId) ||
+              awaitingNotification ||
+              (bufferedTaskIds.has(task.taskId) &&
+                (yield* isKnownOpaqueBackgroundTaskOnNativeThread(nativeThreadId, task.taskId)))
             ) {
               // The work ended, so only its wake is owed; nobody has to act any more.
               const { needsUserAction: _ended, ...owed } = task;
@@ -8052,7 +8075,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const latch = (yield* Ref.get(requestedContinuations)).get(nativeThreadId);
           if (latch !== undefined && latch.retired === null) {
             const subagents = yield* Ref.get(sessionSubagentsByTaskId);
-            for (const entry of (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? []) {
+            for (const entry of buffered) {
               if (entry.type !== "system" || entry.subtype !== "task_notification") continue;
               const registered = subagents.get(entry.task_id);
               if (registered === undefined || tasks.some((owed) => owed.taskId === entry.task_id))
@@ -12672,7 +12695,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               claudeToolResultBlocksFromUserMessage(message).length > 0 &&
               heldTurnNotificationsByNativeThread.get(liveQuery.nativeThreadId)?.turn === context
             ) {
-              heldTurnNotificationsByNativeThread.delete(liveQuery.nativeThreadId);
+              yield* releaseHeldTurnNotifications(liveQuery.nativeThreadId);
             }
             const lifecycle = claudePromptLifecycle(message);
             if (
