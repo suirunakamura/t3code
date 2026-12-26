@@ -70,6 +70,7 @@ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { stopPolicyBlock } from "../scheduling/StopPolicy.ts";
+import { DispatchStopGate } from "../orchestration-v2/DispatchStopGate.ts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
@@ -172,6 +173,18 @@ class WebhookDeliveryStopped extends Schema.TaggedError<WebhookDeliveryStopped>(
   "WebhookDeliveryStopped",
   {},
 ) {}
+
+/** The columns `markRunning` overwrites, in their stored form. */
+interface RunColumns {
+  readonly updated_at: string;
+  readonly last_run_at: string | null;
+  readonly last_run_webhook_delivery_id: string | null;
+  readonly last_run_status: string;
+  readonly last_run_error: string | null;
+  readonly last_run_queued: number;
+  readonly pending_outcome_thread_id: string | null;
+  readonly pending_outcome_message_id: string | null;
+}
 
 interface RateWindow {
   readonly accepted: ReadonlyArray<{ readonly at: number }>;
@@ -1585,6 +1598,17 @@ export const layer = Layer.effect(
           return { task: active, threadId: null, dispatchFailed: false };
         }
 
+        const [beforeRun] = yield* sql<RunColumns>`
+          SELECT updated_at, last_run_at, last_run_webhook_delivery_id, last_run_status,
+            last_run_error, last_run_queued, pending_outcome_thread_id, pending_outcome_message_id
+          FROM scheduled_tasks WHERE task_id = ${active.id}
+        `;
+        const [pendingBeforeRun] =
+          webhook === undefined
+            ? []
+            : yield* sql<{ state: string }>`
+                SELECT state FROM scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId}
+              `;
         if (webhook === undefined) yield* markRunning(active.id, startedAtIso);
         else
           yield* sql
@@ -1608,6 +1632,13 @@ export const layer = Layer.effect(
             ? directRunFireKey(active.id, startedAt, trigger)
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
+        // The orchestrator reads the stop again as it commits this run's command.
+        const refusedByStop = yield* Ref.make<string | null>(null);
+        const stopGate = {
+          commandIds: [commandId],
+          check: stopPolicyBlock(active.id),
+          refused: refusedByStop,
+        };
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
         const prompt = webhook?.prompt ?? active.prompt;
         const threadMode = scheduledTaskThreadMode(active);
@@ -1688,6 +1719,7 @@ export const layer = Layer.effect(
                     threadMode === "new_thread" ? Effect.void : bindThread(active, threadId),
                   ),
                   Effect.map((threadId) => ({ threadId, queued: false })),
+                  Effect.provideService(DispatchStopGate, stopGate),
                 ),
               )
             : yield* Effect.exit(
@@ -1698,10 +1730,49 @@ export const layer = Layer.effect(
                     threadId: boundThreadId,
                     queued: sent.delivery === "queued",
                   })),
+                  Effect.provideService(DispatchStopGate, stopGate),
                 ),
               );
 
         const runSucceeded = result._tag === "Success";
+        const stoppedAtCommit = runSucceeded ? null : yield* Ref.get(refusedByStop);
+        if (stoppedAtCommit !== null) {
+          // Nothing started: undo the running mark, then treat it like the earlier stop checks.
+          if (beforeRun !== undefined) {
+            yield* sql.withTransaction(
+              Effect.gen(function* () {
+                yield* sql`
+                  UPDATE scheduled_tasks
+                  SET updated_at = CASE WHEN updated_at = ${startedAtIso}
+                        THEN ${beforeRun.updated_at} ELSE updated_at END,
+                      last_run_at = ${beforeRun.last_run_at},
+                      last_run_webhook_delivery_id = ${beforeRun.last_run_webhook_delivery_id},
+                      last_run_status = ${beforeRun.last_run_status},
+                      last_run_error = ${beforeRun.last_run_error},
+                      last_run_queued = ${beforeRun.last_run_queued},
+                      pending_outcome_thread_id = ${beforeRun.pending_outcome_thread_id},
+                      pending_outcome_message_id = ${beforeRun.pending_outcome_message_id}
+                  WHERE task_id = ${active.id}
+                    AND last_run_status = 'running'
+                    AND last_run_at = ${startedAtIso}
+                `;
+                if (webhook !== undefined && pendingBeforeRun !== undefined) {
+                  yield* sql`UPDATE scheduled_task_webhook_pending SET state = ${pendingBeforeRun.state}
+                    WHERE delivery_id = ${webhook.deliveryId} AND state = 'running'`;
+                }
+              }),
+            );
+            yield* notifyChanged;
+          }
+          if (webhook !== undefined) return yield* new WebhookDeliveryStopped();
+          if (trigger === "manual") {
+            return yield* taskError(stoppedAtCommit, { taskId: active.id });
+          }
+          if (active.schedule.type !== "once") {
+            yield* rescheduleMissedRun(active, startedAt, "stopped by operator", stoppedAtCommit);
+          }
+          return { task: active, threadId: null, dispatchFailed: false };
+        }
         if (webhook !== undefined && runSucceeded) yield* Ref.set(webhook.dispatched, true);
         const completedAt = yield* localNow;
         const lastRunStatus = runSucceeded ? ("succeeded" as const) : ("failed" as const);
