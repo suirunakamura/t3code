@@ -215,6 +215,7 @@ import {
   runtimeModeCeilingRefusal,
   threadsStartingWork,
 } from "./DispatchModeLimit.ts";
+import { DispatchStopGate } from "./DispatchStopGate.ts";
 import {
   applyToProjection,
   emptyProjection,
@@ -19145,6 +19146,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       ),
     );
+
+    // Read last: planning can wait, and a stop that began meanwhile still refuses the command.
+    const stopGate = yield* DispatchStopGate;
+    if (stopGate !== undefined && stopGate.commandIds.includes(command.commandId)) {
+      const stopped = yield* stopGate.check;
+      if (stopped !== null) {
+        yield* Ref.set(stopGate.refused, stopped);
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: stopped,
+        });
+      }
+    }
 
     if (plan.events.length === 0 && plan.effects.length === 0 && cancelledTask === undefined) {
       // A settle that ended nothing still records its receipt: a replayed Stop

@@ -175,6 +175,9 @@ export const layer = HttpApiBuilder.group(
           return json(401, { error: "invalid_signature" }, "rejected_signature");
         case "disabled":
           return json(409, { error: "hook_disabled" }, "disabled");
+        // 429, not 409: the relay drops a delivery answered 409.
+        case "stopped":
+          return json(429, { error: "automation_stopped" }, "disabled", { "retry-after": "60" });
         case "blocked_by_policy":
           return json(403, { error: "blocked_by_policy" }, "blocked_by_policy");
         case "rate_limited":

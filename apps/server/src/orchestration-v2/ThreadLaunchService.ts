@@ -125,6 +125,8 @@ export interface ThreadLaunchInput {
   /** The group a new thread starts in. */
   readonly group?: ThreadGroup;
   readonly workspaceStrategy: ThreadLaunchWorkspaceStrategy;
+  /** The project folder's checkout, if the caller already looked it up with `currentFolderBranch`. */
+  readonly folderBranch?: string | null;
   readonly initialMessage?: ThreadLaunchInitialMessage;
   readonly importedNativeThread?: {
     readonly ref: {
@@ -285,6 +287,11 @@ export class ThreadLaunchService extends Context.Service<
       ThreadLaunchResult,
       ThreadLaunchError | ThreadManagement.ThreadManagementProviderInstanceDisabledError
     >;
+    /**
+     * The branch checked out in the project folder, so an automated sender can do that slow
+     * Git call before it reads the operator stop.
+     */
+    readonly currentFolderBranch?: (projectId: ProjectId) => Effect.Effect<string | null>;
     /** Check a new worktree's base ref and branch name before creation for early errors; launch otherwise accepts and reports these failures inside the thread. */
     readonly checkWorktreeBase: (
       input: Pick<ThreadLaunchInput, "projectId" | "workspaceStrategy"> & {
@@ -1634,9 +1641,12 @@ const make = Effect.gen(function* () {
               },
             )
           : input.workspaceStrategy;
-      const initialBranch = yield* Effect.interruptible(
-        launchBranch(workspaceStrategy, project.workspaceRoot),
-      );
+      const initialBranch =
+        input.folderBranch !== undefined &&
+        workspaceStrategy.type === "root" &&
+        workspaceStrategy.branch === undefined
+          ? input.folderBranch
+          : yield* Effect.interruptible(launchBranch(workspaceStrategy, project.workspaceRoot));
       const initialWorktreePath =
         workspaceStrategy.type === "existing_worktree" ? workspaceStrategy.worktreePath : null;
       const initialMessage =
@@ -2056,7 +2066,19 @@ const make = Effect.gen(function* () {
         : undefined;
     });
 
+  const currentFolderBranch = (projectId: ProjectId) =>
+    projects.getById(projectId).pipe(
+      Effect.flatMap(
+        Option.match({
+          onNone: () => Effect.succeed(null),
+          onSome: (project) => git.currentBranch(project.workspaceRoot),
+        }),
+      ),
+      Effect.orElseSucceed(() => null),
+    );
+
   return ThreadLaunchService.of({
+    currentFolderBranch,
     launch,
     checkWorktreeBase,
     isNonGitProject,

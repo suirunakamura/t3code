@@ -46,6 +46,7 @@ import {
 } from "../scheduledTasks/Schedule.ts";
 import { currentScheduleId } from "./triggers.ts";
 import { constantTimeEquals } from "../scheduledTasks/webhookVerification.ts";
+import { stopPolicyBlock } from "../scheduling/StopPolicy.ts";
 import {
   answerStamped,
   END_STEP,
@@ -275,7 +276,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   // The engine would replay a paused run for the wake and run its failed step again unasked. The
   // claim keeps the value, and the resume sends it.
   const wake = Effect.fnUntraced(function* (wait: WorkflowStore.WaitRow, value: typeof Woke.Type) {
-    if (resuming.has(wait.run_id) || (yield* store.run(wait.run_id))?.status === "paused") return;
+    if (resuming.has(wait.run_id)) return;
+    const run = yield* store.run(wait.run_id);
+    if (run?.status === "paused") return;
+    // An operator stop holds the wake: the claim keeps the value and a later sweep sends it.
+    if (run && (yield* stopPolicyBlock(run.engine_tag.replace(/@.*$/, ""))) !== null) return;
     // Resumed, but held back until it has its places again: the resume sends the wake.
     if (yield* store.placesReturning(wait.run_id)) return;
     yield* isolateRegistration(wait.run_id, send(wait, value));
@@ -402,7 +407,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             problem: `Run ${earlier.run_id} of ${name} was started by something else under this key, so it cannot be invoked. Give the invoke a key of its own.`,
           });
         }
-        if (earlier.ended_at === null) yield* handOver(earlier.run_id, dispatch(earlier));
+        if (earlier.ended_at === null && (yield* stopPolicyBlock(definition.name)) === null) {
+          yield* handOver(earlier.run_id, dispatch(earlier));
+        }
         return { runId: earlier.run_id };
       });
       const earlier = yield* store.runByKey(name, options.idempotencyKey);
@@ -419,6 +426,12 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         return yield* new WorkflowInputError({
           problem: `The run of ${name} under this key was skipped and has since been deleted, so it is not started again. Give the start a key of its own.`,
         });
+      }
+      // New work is refused. A key that already names a run answers with it, handing nothing over.
+      const stopped = yield* stopPolicyBlock(definition.name);
+      if (stopped !== null) {
+        if (earlier !== undefined) return yield* other(earlier);
+        return yield* new WorkflowInputError({ problem: stopped, stopped: true });
       }
       const payloadCodec = Schema.toCodecJson(definition.payload);
       const encode = Schema.encodeUnknownEffect(payloadCodec);
@@ -679,14 +692,21 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     ),
                     Effect.catchTags({
                       WorkflowInputError: (error) =>
-                        Effect.andThen(
-                          Effect.sync(() => turnedDown.add(key)),
-                          Effect.logWarning("A workflow turned down an item it was started on", {
-                            trigger: id,
-                            item: entry.url,
-                            error,
-                          }),
-                        ),
+                        // A stop is not a refusal of the item: failing here keeps the mark
+                        // before it, so a later look starts it.
+                        error.stopped
+                          ? Effect.fail(error)
+                          : Effect.andThen(
+                              Effect.sync(() => turnedDown.add(key)),
+                              Effect.logWarning(
+                                "A workflow turned down an item it was started on",
+                                {
+                                  trigger: id,
+                                  item: entry.url,
+                                  error,
+                                },
+                              ),
+                            ),
                     }),
                   );
                 }
@@ -805,7 +825,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* start(hook.workflow, delivery.request, {
           idempotencyKey,
           owner: `trigger:${hook.hookId}`,
-        }),
+        }).pipe(
+          // A stopped workflow is busy, not a bad request, so the sender tries again.
+          Effect.catchTags({
+            WorkflowInputError: (error) =>
+              Effect.fail(error.stopped ? new WorkflowHookBusyError({ hook: hook.name }) : error),
+          }),
+        ),
       );
     },
   );
@@ -860,6 +886,26 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* new WorkflowNotRegisteredError({ workflow: row.engine_tag });
     }
     if (row.ended_at !== null) return;
+    // The step marks its run paused from inside the engine, a moment before the engine records
+    // the failure. Resuming in that moment would do nothing, so the record is waited for.
+    const failureRecorded = withEngine(engine.poll(runId)).pipe(
+      Effect.repeat({
+        until: (result) => Option.isSome(result) && result.value._tag === "Suspended",
+        schedule: Schedule.spaced(RESUME_LOOK_EVERY),
+        times: RESUME_LOOKS,
+      }),
+    );
+    // A run already resumed and waiting for its places is let through, or nothing resumes it.
+    if (row.status === "paused") {
+      // Waited before the stop is read, so no wait sits between that read and the resume.
+      yield* failureRecorded;
+      const stopped = yield* stopPolicyBlock(row.engine_tag.replace(/@.*$/, ""));
+      if (stopped !== null) {
+        // The sweep's own resume leaves the run paused and asks again later.
+        if (pause !== undefined) return;
+        return yield* new WorkflowInputError({ problem: stopped });
+      }
+    }
     holdResuming(runId);
     const resumed = yield* Effect.gen(function* () {
       // Marked first: once the engine is resumed, the step may fail again and pause the run, and
@@ -882,15 +928,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* placesFreed;
         return "queued" as const;
       }
-      // The step marks its run paused from inside the engine, a moment before the engine records
-      // the failure. Resuming in that moment would do nothing, so the record is waited for.
-      yield* withEngine(engine.poll(runId)).pipe(
-        Effect.repeat({
-          until: (result) => Option.isSome(result) && result.value._tag === "Suspended",
-          schedule: Schedule.spaced(RESUME_LOOK_EVERY),
-          times: RESUME_LOOKS,
-        }),
-      );
+      if (row.status !== "paused") yield* failureRecorded;
       yield* withEngine(engine.resume(runId));
       yield* store.runUnheld(runId);
       return true;
@@ -922,6 +960,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     // No result may be a start cut off before the engine got it: once a process is enough,
     // but a dispatch that failed is tried again by the next sweep.
     if (Option.isNone(result) && !dispatched.has(row.run_id)) {
+      if ((yield* stopPolicyBlock(row.workflow)) !== null) return;
       if (yield* handOver(row.run_id, dispatch(row))) dispatched.add(row.run_id);
       return;
     }
