@@ -575,6 +575,15 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         AND n.run_id = r.run_id
         AND json_extract(q.payload_json, '$.responseCapability.type') = 'live'
     )`;
+    // A `starting` run occupies a slot once its start is claimed. One being restarted does so
+    // from the moment the restart is queued, because its old provider turn is still running.
+    const startingRunHoldsSlot = sql`r.run_id IN (
+      SELECT json_extract(claimed.payload_json, '$.runId')
+      FROM orchestration_v2_effect_outbox claimed
+      WHERE (claimed.status = 'running' AND claimed.effect_type = 'provider-turn.start')
+        OR (claimed.status IN ('pending', 'running')
+          AND claimed.effect_type = 'provider-turn.restart')
+    )`;
     // `exceptRunId` leaves out a run that was just claimed, to ask what it found on arrival.
     const turnSlotsFull = (exceptRunId?: string) => sql`(
       SELECT COUNT(*) FROM (
@@ -582,12 +591,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
           AND (
             (r.status = 'running' AND NOT ${awaitingAnswer})
-            OR (r.status = 'starting' AND r.run_id IN (
-              SELECT json_extract(claimed.payload_json, '$.runId')
-              FROM orchestration_v2_effect_outbox claimed
-              WHERE claimed.status = 'running'
-                AND claimed.effect_type IN ('provider-turn.start', 'provider-turn.restart')
-            ))
+            OR (r.status = 'starting' AND ${startingRunHoldsSlot})
           )
           AND ${exceptRunId === undefined ? sql`1 = 1` : sql`r.run_id != ${exceptRunId}`}
         LIMIT ${maxConcurrentTurns}
@@ -649,11 +653,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
         AND (
           (r.status = 'running' AND NOT ${awaitingAnswer})
-          OR (r.status = 'starting' AND r.run_id IN (
-            SELECT json_extract(claimed.payload_json, '$.runId')
-            FROM orchestration_v2_effect_outbox claimed
-            WHERE claimed.status = 'running' AND claimed.effect_type = 'provider-turn.start'
-          ))
+          OR (r.status = 'starting' AND ${startingRunHoldsSlot})
         )
         AND json_extract(m.payload_json, '$.createdBy') != 'user'
         AND ${delegatedThread}
