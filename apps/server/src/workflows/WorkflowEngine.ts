@@ -46,6 +46,7 @@ import {
 } from "../scheduledTasks/Schedule.ts";
 import { currentScheduleId } from "./triggers.ts";
 import { constantTimeEquals } from "../scheduledTasks/webhookVerification.ts";
+import { stopPolicyBlock } from "../scheduling/StopPolicy.ts";
 import {
   answerStamped,
   END_STEP,
@@ -420,6 +421,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           problem: `The run of ${name} under this key was skipped and has since been deleted, so it is not started again. Give the start a key of its own.`,
         });
       }
+      // Only new work is refused: a key that already names a run keeps its hand-off.
+      const stopped = earlier === undefined ? yield* stopPolicyBlock(definition.name) : null;
+      if (stopped !== null) return yield* new WorkflowInputError({ problem: stopped });
       const payloadCodec = Schema.toCodecJson(definition.payload);
       const encode = Schema.encodeUnknownEffect(payloadCodec);
       const encoded = yield* encode(input).pipe(
@@ -860,6 +864,15 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return yield* new WorkflowNotRegisteredError({ workflow: row.engine_tag });
     }
     if (row.ended_at !== null) return;
+    // A run already resumed and waiting for its places is let through, or nothing resumes it.
+    if (row.status === "paused") {
+      const stopped = yield* stopPolicyBlock(row.engine_tag.replace(/@.*$/, ""));
+      if (stopped !== null) {
+        // The sweep's own resume leaves the run paused and asks again later.
+        if (pause !== undefined) return;
+        return yield* new WorkflowInputError({ problem: stopped });
+      }
+    }
     holdResuming(runId);
     const resumed = yield* Effect.gen(function* () {
       // Marked first: once the engine is resumed, the step may fail again and pause the run, and

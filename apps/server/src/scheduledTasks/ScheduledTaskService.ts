@@ -69,6 +69,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import { stopPolicyBlock } from "../scheduling/StopPolicy.ts";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
@@ -1391,6 +1392,17 @@ export const layer = Layer.effect(
             (slot !== undefined &&
               DateTime.toEpochMillis(slot) > DateTime.toEpochMillis(startedAt)))
         ) {
+          return { task: active, threadId: null, dispatchFailed: false };
+        }
+        // An operator's stop holds back every trigger, explicit ones included.
+        const stopped = yield* stopPolicyBlock(active.id);
+        if (stopped !== null) {
+          if (webhook !== undefined) return yield* new WebhookDeliverySkipped({ reason: stopped });
+          if (trigger === "manual") return yield* taskError(stopped, { taskId: active.id });
+          // A one-time task has no later slot to move to: it stays due until the stop ends.
+          if (active.schedule.type !== "once") {
+            yield* rescheduleMissedRun(active, startedAt, "stopped by operator", stopped);
+          }
           return { task: active, threadId: null, dispatchFailed: false };
         }
         // A thread that stays busy would otherwise collect one copy of the
