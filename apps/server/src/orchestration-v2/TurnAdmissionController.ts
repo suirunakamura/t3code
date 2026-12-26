@@ -37,9 +37,10 @@ export const delegatedRunCap = (env: NodeJS.ProcessEnv) => {
 export const load1Defer = (env: NodeJS.ProcessEnv) => {
   const configured = env.T3_OUTBOX_LOAD1_DEFER?.trim();
   const parsed = configured ? Number(configured) : Number.NaN;
-  const threshold = Number.isNaN(parsed) ? 20 : parsed;
+  const threshold = Number.isFinite(parsed) ? parsed : 20;
   if (threshold <= 0) return undefined;
-  return { threshold, retryMs: positive(env.T3_OUTBOX_LOAD1_RETRY_MS, 5_000) };
+  const retryMs = Math.floor(positive(env.T3_OUTBOX_LOAD1_RETRY_MS, 5_000));
+  return { threshold, retryMs: Math.min(60_000, Math.max(1, retryMs)) };
 };
 
 // This builds a reusable stateful controller; it is not an Effect operation itself.

@@ -421,8 +421,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       return load1 > loadDefer.threshold ? { ...loadDefer, load1 } : undefined;
     };
     // Turn starts nobody typed: agents, workflows, the server and scheduled tasks. Stops, steers
-    // and a person's own turns are never held. A start with a person's turn queued behind it on
-    // the same thread is let through, or that turn would wait for the load to drop.
+    // and a person's own turns are never held. A pending start blocks every later effect on its
+    // thread, so one with a person's turn or a release queued behind it is let through: order is
+    // kept and neither waits for the load to drop. A held queue entry is not waiting to run.
     const autonomousStart = sql`(
       candidate.effect_type = 'provider-turn.start'
       AND EXISTS (
@@ -441,8 +442,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
         WHERE r.thread_id = candidate.thread_id
           AND r.status = 'queued'
+          AND COALESCE(json_extract(r.payload_json, '$.queueHeld'), 0) = 0
           AND json_extract(m.payload_json, '$.createdBy') = 'user'
           AND json_extract(m.payload_json, '$.scheduledTaskId') IS NULL
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_effect_outbox release
+        WHERE release.thread_id = candidate.thread_id
+          AND release.status = 'pending'
+          AND release.rowid > candidate.rowid
+          AND release.effect_type IN (
+            'provider-session.detach', 'delegated-tasks.stop', 'terminal.cleanup'
+          )
       )
     )`;
     let lastLoadDeferLogAt = Number.NEGATIVE_INFINITY;
