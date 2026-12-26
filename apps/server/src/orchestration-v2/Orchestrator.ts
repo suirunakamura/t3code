@@ -15329,6 +15329,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly run: OrchestrationV2Run;
     readonly now: DateTime.Utc;
     readonly cleanup?: true;
+    // The interrupt of this run failed; the item tells the caller of this command so.
+    readonly failed?: true;
   }) {
     const { command, events, thread, run, now } = input;
     if (run.rootNodeId === null || run.providerThreadId === null) return;
@@ -15337,7 +15339,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     if (
       pendingItems.some((item) => item.runId === run.id && item.type === "run_interrupt_request") ||
-      (yield* stopReachedRun(command, thread.id, run.id))
+      (input.failed !== true && (yield* stopReachedRun(command, thread.id, run.id)))
     ) {
       return;
     }
@@ -15362,8 +15364,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nativeItemRef: null,
         parentItemId: null,
         ordinal: yield* nextTurnItemOrdinal({ thread, turnItems: pendingItems }),
-        status: "completed",
-        title: "Interrupt requested",
+        status: input.failed ? "failed" : "completed",
+        title: input.failed ? "Interrupt failed" : "Interrupt requested",
         startedAt: now,
         completedAt: now,
         updatedAt: now,
@@ -16696,6 +16698,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         run,
         now,
         ...(ended ? { cleanup: true as const } : {}),
+        // Only a failed interrupt leaves a target here.
+        ...(run.id === target?.id ? { failed: true as const } : {}),
       });
     }
     // Record and item are written together, so an active record without a live item lost its end.
