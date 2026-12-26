@@ -407,6 +407,8 @@ export interface EffectOutboxV2Shape {
     readonly error: string;
   }) => Effect.Effect<boolean, EffectOutboxError>;
   readonly pruneSettled: Effect.Effect<number, EffectOutboxError>;
+  /** Whether a run's pending provider start is refused by a turn admission cap right now. */
+  readonly isStartHeld?: (runId: RunId) => Effect.Effect<boolean, EffectOutboxError>;
 }
 
 export class EffectOutboxV2 extends Context.Service<EffectOutboxV2, EffectOutboxV2Shape>()(
@@ -540,6 +542,34 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           )
       )
     )`;
+    // A run blocked on an unanswered live approval or question stays `running` but does no work,
+    // so it does not occupy a slot. Answering it can exceed a cap until other turns finish.
+    const awaitingAnswer = sql`EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runtime_requests q
+      JOIN orchestration_v2_projection_nodes n ON n.node_id = q.node_id
+      WHERE q.thread_id = r.thread_id
+        AND q.status = 'pending'
+        AND n.run_id = r.run_id
+        AND json_extract(q.payload_json, '$.responseCapability.type') = 'live'
+    )`;
+    // `exceptRunId` leaves out a run that was just claimed, to ask what it found on arrival.
+    const turnSlotsFull = (exceptRunId?: string) => sql`(
+      SELECT COUNT(*) FROM (
+        SELECT r.run_id FROM orchestration_v2_projection_runs r
+        WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+          AND (
+            (r.status = 'running' AND NOT ${awaitingAnswer})
+            OR (r.status = 'starting' AND r.run_id IN (
+              SELECT json_extract(claimed.payload_json, '$.runId')
+              FROM orchestration_v2_effect_outbox claimed
+              WHERE claimed.status = 'running'
+                AND claimed.effect_type IN ('provider-turn.start', 'provider-turn.restart')
+            ))
+          )
+          AND ${exceptRunId === undefined ? sql`1 = 1` : sql`r.run_id != ${exceptRunId}`}
+        LIMIT ${maxConcurrentTurns}
+      )
+    ) >= ${maxConcurrentTurns}`;
     // Count reservations as soon as a worker claims startup. The claim UPDATE checks the cap
     // atomically, so multiple workers cannot claim the same remaining capacity.
     const concurrencyHold = (now: DateTime.Utc) => {
@@ -547,22 +577,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       const cutoff = DateTime.formatIso(DateTime.subtractDuration(now, Duration.millis(maxWaitMs)));
       return sql`(
         candidate.effect_id NOT LIKE 'effect:restart-%'
-        AND (
-          SELECT COUNT(*) FROM (
-            SELECT r.run_id FROM orchestration_v2_projection_runs r
-            WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-              AND (
-                r.status = 'running'
-                OR (r.status = 'starting' AND r.run_id IN (
-                  SELECT json_extract(claimed.payload_json, '$.runId')
-                  FROM orchestration_v2_effect_outbox claimed
-                  WHERE claimed.status = 'running'
-                    AND claimed.effect_type IN ('provider-turn.start', 'provider-turn.restart')
-                ))
-              )
-            LIMIT ${maxConcurrentTurns}
-          )
-        ) >= ${maxConcurrentTurns}
+        AND ${turnSlotsFull()}
         -- Let one overdue start through after a quiet window so parents can wait for children.
         AND (candidate.created_at > ${cutoff} OR EXISTS (
           SELECT 1 FROM orchestration_v2_effect_outbox recent
@@ -592,6 +607,37 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     };
     const lastDeferLogAt = new Map<AdmissionHold["reason"], number>();
     if (runCap !== undefined) yield* Effect.logInfo("Delegated run cap is active", runCap);
+    const delegatedThread = sql`(json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+      OR json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL)`;
+    const delegatedStart = sql`EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runs r
+      JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+      JOIN orchestration_v2_projection_messages m
+        ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+      WHERE r.run_id = json_extract(candidate.payload_json, '$.runId')
+        AND r.status = 'starting'
+        AND json_extract(m.payload_json, '$.createdBy') = 'agent'
+        AND ${delegatedThread}
+    )`;
+    const delegatedSlotsFull = (max: number, exceptRunId?: string) => sql`(
+      SELECT COUNT(*) FROM orchestration_v2_projection_runs r
+      JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+      JOIN orchestration_v2_projection_messages m
+        ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
+      -- The first term repeats the partial index predicate so SQLite uses that index.
+      WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+        AND (
+          (r.status = 'running' AND NOT ${awaitingAnswer})
+          OR (r.status = 'starting' AND r.run_id IN (
+            SELECT json_extract(claimed.payload_json, '$.runId')
+            FROM orchestration_v2_effect_outbox claimed
+            WHERE claimed.status = 'running' AND claimed.effect_type = 'provider-turn.start'
+          ))
+        )
+        AND json_extract(m.payload_json, '$.createdBy') != 'user'
+        AND ${delegatedThread}
+        AND ${exceptRunId === undefined ? sql`1 = 1` : sql`r.run_id != ${exceptRunId}`}
+    ) >= ${max}`;
     // A delegated start waits while `max` delegated runs are executing. If none was claimed for
     // `maxWaitMs`, one passes, so parents waiting on children cannot deadlock the queue.
     // Evaluated inside the claim statement so concurrent workers cannot overshoot.
@@ -600,40 +646,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       const cutoff = DateTime.formatIso(
         DateTime.subtractDuration(now, Duration.millis(runCap.maxWaitMs)),
       );
-      const delegatedThread = sql`(json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
-        OR json_extract(t.payload_json, '$.delegatedFrom') IS NOT NULL)`;
       return sql`(
         candidate.effect_type != 'provider-turn.start'
         -- Restart recovery re-sends work that was already admitted; holding it would stall restarts.
         OR candidate.effect_id LIKE 'effect:restart-%'
-        OR NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_runs r
-          JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
-          JOIN orchestration_v2_projection_messages m
-            ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
-          WHERE r.run_id = json_extract(candidate.payload_json, '$.runId')
-            AND r.status = 'starting'
-            AND json_extract(m.payload_json, '$.createdBy') = 'agent'
-            AND ${delegatedThread}
-        )
-        OR (
-          SELECT COUNT(*) FROM orchestration_v2_projection_runs r
-          JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
-          JOIN orchestration_v2_projection_messages m
-            ON m.message_id = json_extract(r.payload_json, '$.userMessageId')
-          -- The first term repeats the partial index predicate so SQLite uses that index.
-          WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
-            AND (
-              r.status = 'running'
-              OR (r.status = 'starting' AND r.run_id IN (
-                SELECT json_extract(claimed.payload_json, '$.runId')
-                FROM orchestration_v2_effect_outbox claimed
-                WHERE claimed.status = 'running' AND claimed.effect_type = 'provider-turn.start'
-              ))
-            )
-            AND json_extract(m.payload_json, '$.createdBy') != 'user'
-            AND ${delegatedThread}
-        ) < ${runCap.max}
+        OR NOT ${delegatedStart}
+        OR NOT ${delegatedSlotsFull(runCap.max)}
         OR NOT EXISTS (
           SELECT 1 FROM orchestration_v2_effect_outbox recent
           JOIN orchestration_v2_projection_threads t ON t.thread_id = recent.thread_id
@@ -647,6 +665,55 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         )
       )`;
     };
+    // The wait window lets a start through although its cap is full. Record each one.
+    // Untraced like the claim it runs inside.
+    const logCapBypass = Effect.fnUntraced(
+      function* (effect: OrchestrationEffectV2, lane: EffectLane | undefined) {
+        if (effect.request.type !== "provider-turn.start") return;
+        if (effect.id.startsWith("effect:restart-")) return;
+        const runId = effect.request.runId;
+        const rows = yield* sql<{
+          readonly delegated: number;
+          readonly concurrency: number;
+        }>`
+          SELECT
+            ${
+              runCap === undefined
+                ? sql`0`
+                : sql`(${delegatedStart} AND ${delegatedSlotsFull(runCap.max, runId)})`
+            } AS delegated,
+            ${
+              maxConcurrentTurns <= 0 || (lane !== undefined && lane !== "turns")
+                ? sql`0`
+                : sql`(${deferrableStart} AND ${turnSlotsFull(runId)})`
+            } AS concurrency
+          FROM orchestration_v2_effect_outbox AS candidate
+          WHERE candidate.effect_id = ${effect.id}
+        `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
+        const found = rows[0];
+        if (found === undefined) return;
+        const bypassed = [
+          ...(found.delegated && runCap !== undefined
+            ? [{ cap: "delegated-runs", max: runCap.max, maxWaitMs: runCap.maxWaitMs }]
+            : []),
+          ...(found.concurrency
+            ? [{ cap: "concurrent-turns", max: maxConcurrentTurns, maxWaitMs }]
+            : []),
+        ];
+        for (const entry of bypassed) {
+          yield* Effect.logWarning("Admitted a turn start over a full cap after the wait window", {
+            effectId: effect.id,
+            runId,
+            ...entry,
+          });
+        }
+      },
+      // The row is already claimed; a failed log read must not lose it.
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to check a turn start against the admission caps", cause),
+      ),
+      Effect.uninterruptible,
+    );
     const available = {
       control: yield* Queue.dropping<void>(64),
       turns: yield* Queue.dropping<void>(64),
@@ -1100,6 +1167,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             const decoded = yield* Effect.result(rowToEffect(row));
             if (Result.isSuccess(decoded)) {
               cancellationSignals.set(row.effect_id, Deferred.makeUnsafe<void>());
+              yield* logCapBypass(decoded.success, lane);
               return Option.some(decoded.success);
             }
             // Left running, an unreadable row would block every later effect on its thread.
@@ -1118,6 +1186,21 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.mapError((cause) =>
           isEffectOutboxError(cause) ? cause : new EffectOutboxError({ operation: "claim", cause }),
         ),
+      ),
+      isStartHeld: Effect.fnUntraced(
+        function* (runId) {
+          const now = yield* DateTime.now;
+          const rows = yield* sql`
+            SELECT 1 AS held FROM orchestration_v2_effect_outbox AS candidate
+            WHERE candidate.status = 'pending'
+              AND candidate.effect_type = 'provider-turn.start'
+              AND json_extract(candidate.payload_json, '$.runId') = ${runId}
+              AND (NOT ${belowDelegatedRunCap(now)} OR (${concurrencyHold(now)} AND ${deferrableStart}))
+            LIMIT 1
+          `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
+          return rows.length > 0;
+        },
+        Effect.mapError((cause) => new EffectOutboxError({ operation: "start-held", cause })),
       ),
       nextClaimableAt: Effect.fnUntraced(
         function* ({ lane, delegateFilter }: ClaimOptions = {}) {
