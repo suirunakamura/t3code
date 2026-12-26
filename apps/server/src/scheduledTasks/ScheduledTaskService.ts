@@ -2904,6 +2904,13 @@ export const layer = Layer.effect(
             yield* observe("disabled");
             return { _tag: "disabled" as const };
           }
+          // Without dedupe nothing is stored before the run starts, so a stop refuses the
+          // delivery. Deduped deliveries are stored and wait in the queue instead.
+          if (schedule.dedupe === undefined && (yield* stopPolicyBlock(task.id)) !== null) {
+            yield* log("disabled");
+            yield* observe("disabled");
+            return { _tag: "disabled" as const };
+          }
           const signature = schedule.signature;
           if (signature !== null) {
             const verified =
