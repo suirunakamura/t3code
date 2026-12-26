@@ -1459,22 +1459,6 @@ const threadInterruptCommand = Command.make("interrupt", {
             { threadId, ...(flags.stop ? { stop: true } : {}) },
             OrchestratorMcpThreadInterruptResult,
           );
-          // Stop reports no_active_run also when interrupting the running turn
-          // failed (the server only logs that), so look before saying so.
-          if (flags.stop && result.status === "no_active_run") {
-            const { thread } = yield* tools.call(
-              "t3_thread_read",
-              { threadId, limit: 1, runLimit: 1 },
-              OrchestratorMcpThreadReadResult,
-            );
-            if (thread.activeRunId !== null) {
-              return yield* new ThreadToolFailedError({
-                tool: "t3_thread_interrupt",
-                code: "interrupt_failed",
-                detail: `Thread ${threadId} is still running ${thread.activeRunId}; it was not interrupted.`,
-              });
-            }
-          }
           yield* flags.json
             ? printJson(result)
             : Console.log(

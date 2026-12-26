@@ -4449,6 +4449,19 @@ const make = Effect.gen(function* () {
               event.payload.type === "run_interrupt_request" &&
               event.payload.providerTurnId !== null),
         )?.event.runId;
+        // A failed interrupt is only logged by the orchestrator. Read every run,
+        // because thread shells leave silent runs out.
+        if (interrupted === undefined) {
+          const { runs } = yield* loadThreadRecords(input.threadId, ["runs"], {
+            runStatuses: ["preparing", "starting", "running"],
+          });
+          if (runs.length > 0) {
+            return yield* failure(
+              "orchestration_error",
+              `Unable to stop thread ${input.threadId}: a run is still active.`,
+            );
+          }
+        }
         return {
           threadId: input.threadId,
           runId: interrupted ?? null,
