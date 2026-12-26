@@ -361,7 +361,8 @@ export const applyAntigravityAcpModelSelection = Effect.fn("applyAntigravityAcpM
       return yield* Effect.fail(
         input.mapError(
           EffectAcpErrors.AcpRequestError.invalidParams(
-            `Antigravity model '${resolved}' is unavailable for this Google account. Select an available model.`,
+            `Antigravity model '${resolved}' is not in the model list this session reported (${listed.length} models). Select a listed model.`,
+            { t3ModelList: { listedCount: listed.length } },
           ),
         ),
       );

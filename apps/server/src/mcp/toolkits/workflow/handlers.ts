@@ -133,7 +133,10 @@ export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
         yield* (
           input.action === "resume"
             ? workflows.resume(runId)
-            : workflows.cancel(runId, input.reason)
+            : workflows.cancel(
+                runId,
+                input.reason ?? "cancelled by an agent tool call, no reason given",
+              )
         ).pipe(Effect.mapError(refused));
         return yield* workflows.get(runId).pipe(Effect.mapError(refused));
       }),

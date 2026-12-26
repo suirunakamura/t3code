@@ -1026,6 +1026,20 @@ export interface AcpSessionActivationOptions {
   readonly httpMcpServers?: ReadonlyArray<EffectAcpSchema.McpServer>;
 }
 
+/** Where the session's model list came from and how long it was, when it changes. */
+const logModelList = (
+  source: "session-setup" | "session-response" | "config_option_update",
+  configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+) => {
+  const option = findModelConfigOption(configOptions);
+  return option === undefined
+    ? Effect.void
+    : Effect.logInfo("orchestration-v2.acp-model-list", {
+        source,
+        listedCount: collectSessionConfigOptionValues(option).length,
+      });
+};
+
 export class AcpSessionRuntime extends Context.Service<
   AcpSessionRuntime,
   {
@@ -1897,6 +1911,9 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           configId: configOption.id,
           allowedValues,
           receivedValue: value,
+          ...(configOption === findModelConfigOption(configOptions)
+            ? { t3ModelList: { listedCount: allowedValues.length } }
+            : {}),
         },
       });
     },
@@ -1912,6 +1929,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
   ) {
     const configOptions = sessionConfigOptionsFromSetup(response);
     yield* SubscriptionRef.set(configOptionsRef, configOptions);
+    yield* logModelList("session-response", configOptions);
     yield* Queue.offer(eventQueue, {
       _tag: "ConfigOptionsUpdated",
       configOptions,
@@ -2472,6 +2490,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
 
     yield* Ref.set(modeStateRef, parseSessionModeState(sessionSetupResult));
     yield* SubscriptionRef.set(configOptionsRef, sessionConfigOptionsFromSetup(sessionSetupResult));
+    yield* logModelList("session-setup", sessionConfigOptionsFromSetup(sessionSetupResult));
 
     const nextState = {
       sessionId,
@@ -3055,6 +3074,7 @@ const handleSessionUpdate =
     if (params.update.sessionUpdate === "config_option_update") {
       const configOptions = params.update.configOptions;
       yield* SubscriptionRef.set(configOptionsRef, configOptions);
+      yield* logModelList("config_option_update", configOptions);
       yield* Ref.update(
         modeStateRef,
         (current) => parseSessionModeState({ configOptions }) ?? current,

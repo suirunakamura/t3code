@@ -48,6 +48,23 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
 
 const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecutionError);
 
+/** `Cause.pretty` names the wrapper only; this names what it wraps. */
+function causeChain(cause: Cause.Cause<unknown>): string {
+  const parts: Array<string> = [];
+  let next: unknown = Cause.squash(cause);
+  for (let depth = 0; depth < 8 && typeof next === "object" && next !== null; depth++) {
+    const { _tag, name, message, cause: inner } = next as Record<string, unknown>;
+    const label = typeof _tag === "string" ? _tag : typeof name === "string" ? name : "Error";
+    parts.push(
+      typeof message === "string" && message.length > 0
+        ? `${label}: ${message.slice(0, 300)}`
+        : label,
+    );
+    next = inner;
+  }
+  return parts.join(" <- ");
+}
+
 /**
  * Do not apply this to `provider-turn.restart`: that compound effect also runs
  * detach and start. Swallowing a start failure that happens to mention
@@ -276,7 +293,16 @@ export const layerExecutor: Layer.Layer<
                 ),
               );
           case "provider-turn.start":
-            return startRun(effect, effect.request.runId, willRetry, options?.launchSlot).pipe(
+            return Effect.logInfo("orchestration-v2.turn-trace", {
+              stage: "start-claimed",
+              runId: effect.request.runId,
+              threadId: effect.threadId,
+              requestedAt: effect.createdAt,
+              attemptCount: effect.attemptCount,
+            }).pipe(
+              Effect.andThen(
+                startRun(effect, effect.request.runId, willRetry, options?.launchSlot),
+              ),
               Effect.mapError(
                 (cause) =>
                   new OrchestrationEffectExecutionError({
@@ -1056,8 +1082,12 @@ export const layerWithOptions = (
             }).pipe(Effect.onError((cause) => recoverPostSuccessSettlement(effect, cause)));
           }
 
-          const error = Cause.pretty(exit.cause);
-          const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
+          const pretty = Cause.pretty(exit.cause);
+          const nonRetryable = isNonRetryableProviderTurnControlFailure(
+            effect.request.type,
+            pretty,
+          );
+          const error = `${causeChain(exit.cause)}\n${pretty}`;
           if (effect.request.type !== "provider-runtime.continue") {
             yield* Effect.logWarning("Orchestration effect execution failed", {
               effectId: effect.id,

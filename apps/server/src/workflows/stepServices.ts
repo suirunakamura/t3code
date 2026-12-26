@@ -274,7 +274,7 @@ export const forStep = (
             );
           }
           const engine = yield* engineOf(link);
-          return yield* engine.cancel(target, reason);
+          return yield* engine.cancel(target, reason ?? `cancelled by run ${runId}`);
         }),
         withdraw: Effect.fn("Runs.withdraw")(function* (target, wait, reason) {
           const engine = yield* engineOf(link);
