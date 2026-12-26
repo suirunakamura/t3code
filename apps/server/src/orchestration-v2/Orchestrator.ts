@@ -15329,6 +15329,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly run: OrchestrationV2Run;
     readonly now: DateTime.Utc;
     readonly cleanup?: true;
+    // The interrupt of this run failed; the item tells the caller of this command so.
+    readonly failed?: true;
   }) {
     const { command, events, thread, run, now } = input;
     if (run.rootNodeId === null || run.providerThreadId === null) return;
@@ -15337,7 +15339,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     if (
       pendingItems.some((item) => item.runId === run.id && item.type === "run_interrupt_request") ||
-      (yield* stopReachedRun(command, thread.id, run.id))
+      // A finished run with background work may carry an earlier request; a live one is
+      // left as is, and the caller sees that it is still active.
+      (!(input.failed && !hasLiveRun({ runs: [run] })) &&
+        (yield* stopReachedRun(command, thread.id, run.id)))
     ) {
       return;
     }
@@ -15363,12 +15368,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         parentItemId: null,
         ordinal: yield* nextTurnItemOrdinal({ thread, turnItems: pendingItems }),
         status: "completed",
-        title: "Interrupt requested",
+        title: input.failed ? "Interrupt failed" : "Interrupt requested",
         startedAt: now,
         completedAt: now,
         updatedAt: now,
         type: "run_interrupt_request",
         message: command.reason ?? RUN_STOPPED_BY_USER_REASON,
+        ...(input.failed ? { interruptFailed: true } : {}),
       },
     });
   });
@@ -16696,6 +16702,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         run,
         now,
         ...(ended ? { cleanup: true as const } : {}),
+        // Only a failed interrupt leaves a target here.
+        ...(run.id === target?.id ? { failed: true as const } : {}),
       });
     }
     // Record and item are written together, so an active record without a live item lost its end.
