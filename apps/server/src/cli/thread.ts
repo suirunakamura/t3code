@@ -4,6 +4,7 @@ import {
   ModelSelection,
   NonNegativeInt,
   OrchestratorMcpFailure,
+  OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadListResult,
   OrchestratorMcpThreadPullRequest,
   OrchestratorMcpThreadReadResult,
@@ -1433,12 +1434,49 @@ const threadConfigureCommand = Command.make("configure", {
   ),
 );
 
+const threadInterruptCommand = Command.make("interrupt", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  stop: Flag.Boolean("stop").pipe(
+    Flag.withDescription(
+      "Stop as the thread's Stop button does: also hold queued messages, end pull request watches, and stop delegated tasks.",
+    ),
+    Flag.withDefault(false),
+  ),
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription("Interrupt a thread's running turn. An idle thread is left as it is."),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      yield* withThreadTools(
+        flags,
+        Effect.fn("cli.thread.interrupt")(function* (tools) {
+          const result = yield* tools.call(
+            "t3_thread_interrupt",
+            { threadId, ...(flags.stop ? { stop: true } : {}) },
+            OrchestratorMcpThreadInterruptResult,
+          );
+          yield* flags.json
+            ? printJson(result)
+            : Console.log(
+                result.status === "interrupt_requested"
+                  ? "Interrupt requested."
+                  : "Nothing to interrupt.",
+              );
+        }),
+      );
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 export const threadCommand = Command.make("thread").pipe(
   Command.withDescription("Start, message, and read threads on the running server."),
   Command.withSubcommands([
     threadListCommand,
     threadStartCommand,
     threadSendCommand,
+    threadInterruptCommand,
     threadShowCommand,
     threadConfigureCommand,
   ]),
