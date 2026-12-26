@@ -1291,7 +1291,8 @@ export const layer = Layer.effect(
         Effect.asVoid,
       );
 
-    // Passed: exit 0. Skipped: any other exit. A string: the command could not finish.
+    // Passed: exit 0. Skipped: any other exit. Another string: the command could not finish.
+    // `stopped`: an operator stop began before the command could be started.
     const checkGate = Effect.fn("ScheduledTaskService.checkGate")(function* (
       task: ScheduledTask,
       script: string,
@@ -1335,6 +1336,8 @@ export const layer = Layer.effect(
           maxOutputBytes: 4096,
           outputMode: "truncate",
         });
+      const stopped = yield* stopPolicyBlock(task.id);
+      if (stopped !== null) return { stopped };
       const result = yield* runIn(cwd).pipe(
         // Storage cleanup removes a thread's worktree but keeps its path; only the run recreates it.
         Effect.catchTags({
@@ -1488,13 +1491,32 @@ export const layer = Layer.effect(
         // Run now and webhook deliveries are explicit requests, so only timed runs check first.
         if (trigger === "scheduled" && active.gateScript !== undefined) {
           const gate = yield* checkGate(active, active.gateScript);
+          // A stop that began before or during the gate wins over a refusing answer, which
+          // would otherwise use up a one-time task. A passing one is held by the last check.
+          const stoppedAtGate =
+            typeof gate !== "string"
+              ? gate.stopped
+              : gate === "passed"
+                ? null
+                : yield* stopPolicyBlock(active.id);
+          if (stoppedAtGate !== null) {
+            if (active.schedule.type !== "once") {
+              yield* rescheduleMissedRun(
+                active,
+                DateTime.max(startedAt, yield* localNow),
+                "stopped by operator",
+                stoppedAtGate,
+              );
+            }
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
           if (gate !== "passed") {
             yield* rescheduleMissedRun(
               active,
               // A clock step back during the gate must not offer the skipped slot again.
               DateTime.max(startedAt, yield* localNow),
               "gate script did not pass",
-              gate === "skipped" ? undefined : gate,
+              gate === "skipped" || typeof gate !== "string" ? undefined : gate,
             );
             return { task: active, threadId: null, dispatchFailed: false };
           }
