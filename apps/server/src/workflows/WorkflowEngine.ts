@@ -688,13 +688,20 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
                     ),
                     Effect.catchTags({
                       WorkflowInputError: (error) =>
-                        Effect.andThen(
-                          Effect.sync(() => turnedDown.add(key)),
-                          Effect.logWarning("A workflow turned down an item it was started on", {
-                            trigger: id,
-                            item: entry.url,
-                            error,
-                          }),
+                        stopPolicyBlock(definition.name).pipe(
+                          Effect.flatMap((stopped) =>
+                            // A stop is not a refusal of the item: failing here keeps the mark
+                            // before it, so a later look starts it.
+                            stopped !== null
+                              ? Effect.fail(error)
+                              : Effect.andThen(
+                                  Effect.sync(() => turnedDown.add(key)),
+                                  Effect.logWarning(
+                                    "A workflow turned down an item it was started on",
+                                    { trigger: id, item: entry.url, error },
+                                  ),
+                                ),
+                          ),
                         ),
                     }),
                   );
@@ -814,7 +821,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* start(hook.workflow, delivery.request, {
           idempotencyKey,
           owner: `trigger:${hook.hookId}`,
-        }),
+        }).pipe(
+          // A stopped workflow is busy, not a bad request, so the sender tries again.
+          Effect.catchTags({
+            WorkflowInputError: (error) =>
+              stopPolicyBlock(hook.workflow).pipe(
+                Effect.flatMap((stopped) =>
+                  Effect.fail(
+                    stopped === null ? error : new WorkflowHookBusyError({ hook: hook.name }),
+                  ),
+                ),
+              ),
+          }),
+        ),
       );
     },
   );

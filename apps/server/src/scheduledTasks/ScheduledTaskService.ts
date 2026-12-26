@@ -204,6 +204,8 @@ export type WebhookTriggerResult =
   | { readonly _tag: "not_found" }
   | { readonly _tag: "rejected_signature" }
   | { readonly _tag: "disabled" }
+  // An operator stop: the sender or relay keeps the delivery and tries again.
+  | { readonly _tag: "stopped" }
   | { readonly _tag: "blocked_by_policy" }
   | {
       readonly _tag: "rate_limited";
@@ -1486,6 +1488,14 @@ export const layer = Layer.effect(
               "gate script did not pass",
               gate === "skipped" ? undefined : gate,
             );
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
+          // The gate can take long enough for a stop to begin.
+          const stoppedSince = yield* stopPolicyBlock(active.id);
+          if (stoppedSince !== null) {
+            if (active.schedule.type !== "once") {
+              yield* rescheduleMissedRun(active, startedAt, "stopped by operator", stoppedSince);
+            }
             return { task: active, threadId: null, dispatchFailed: false };
           }
         }
@@ -2905,11 +2915,11 @@ export const layer = Layer.effect(
             return { _tag: "disabled" as const };
           }
           // Without dedupe nothing is stored before the run starts, so a stop refuses the
-          // delivery. Deduped deliveries are stored and wait in the queue instead.
+          // delivery for a later retry. Deduped deliveries are stored and wait in the queue instead.
           if (schedule.dedupe === undefined && (yield* stopPolicyBlock(task.id)) !== null) {
             yield* log("disabled");
             yield* observe("disabled");
-            return yield* releaseClaim({ _tag: "disabled" as const });
+            return yield* releaseClaim({ _tag: "stopped" as const });
           }
           const signature = schedule.signature;
           if (signature !== null) {
