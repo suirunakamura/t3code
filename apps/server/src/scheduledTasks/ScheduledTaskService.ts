@@ -1735,7 +1735,14 @@ export const layer = Layer.effect(
               );
 
         const runSucceeded = result._tag === "Success";
-        const stoppedAtCommit = runSucceeded ? null : yield* Ref.get(refusedByStop);
+        // A failure that left nothing accepted while a stop is active is the stop too, even
+        // when the attempt ended before it reached the orchestrator's commit.
+        const stoppedAtCommit = runSucceeded
+          ? null
+          : ((yield* Ref.get(refusedByStop)) ??
+            ((yield* threadManagement.hasReceipt(commandId))
+              ? null
+              : yield* stopPolicyBlock(active.id)));
         if (stoppedAtCommit !== null) {
           // Nothing started: undo the running mark, then treat it like the earlier stop checks.
           if (beforeRun !== undefined) {
@@ -1763,6 +1770,19 @@ export const layer = Layer.effect(
               }),
             );
             yield* notifyChanged;
+            // Marking the run ended the previous run's outcome watch; start it again.
+            if (
+              beforeRun.last_run_at !== null &&
+              beforeRun.pending_outcome_thread_id !== null &&
+              beforeRun.pending_outcome_message_id !== null
+            ) {
+              yield* watchRunOutcome(
+                active.id,
+                beforeRun.last_run_at,
+                ThreadId.make(beforeRun.pending_outcome_thread_id),
+                MessageId.make(beforeRun.pending_outcome_message_id),
+              );
+            }
           }
           if (webhook !== undefined) return yield* new WebhookDeliveryStopped();
           if (trigger === "manual") {
