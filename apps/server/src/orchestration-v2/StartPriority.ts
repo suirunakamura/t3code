@@ -84,9 +84,12 @@ export const makeStartPriority = (environment: Readonly<Record<string, string | 
       if (event.event === "achieve") achieved.add(event.id);
       else if (typeof event.thread === "string") threads.set(event.id, event.thread);
     }
-    const targets = ranked
-      .filter((id) => threads.has(id) && !achieved.has(id))
-      .slice(0, TOP_GOALS);
+    const targets = ranked.filter((id) => threads.has(id) && !achieved.has(id)).slice(0, TOP_GOALS);
+    return { targets, threadIds: targets.map((id) => threads.get(id)!) };
+  };
+
+  /** Call only when a claim is actually ordered by these targets. */
+  const markApplied = async (nowMs: number, targets: ReadonlyArray<string>) => {
     // Readers treat a missing or old marker as "the server is not applying the order".
     if (nowMs - appliedAt >= APPLIED_WRITE_INTERVAL_MS) {
       try {
@@ -101,7 +104,6 @@ export const makeStartPriority = (environment: Readonly<Record<string, string | 
         // The marker is observability only; ordering still applies.
       }
     }
-    return { targets, threadIds: targets.map((id) => threads.get(id)!) };
   };
 
   const recordWait = async (entry: Readonly<Record<string, unknown>>) => {
@@ -113,5 +115,5 @@ export const makeStartPriority = (environment: Readonly<Record<string, string | 
     }
   };
 
-  return { read, recordWait };
+  return { read, markApplied, recordWait };
 };
