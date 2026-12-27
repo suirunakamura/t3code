@@ -365,6 +365,9 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         Effect.gen(function* () {
           const now = yield* store.run(runId);
           if (now === undefined || now.ended_at !== null) return false;
+          // A stop may have begun since the caller looked. The row stays, so the sweep hands
+          // the run over once the stop is lifted.
+          if ((yield* stopPolicyBlock(now.workflow)) !== null) return false;
           yield* execute;
           return true;
         }),
