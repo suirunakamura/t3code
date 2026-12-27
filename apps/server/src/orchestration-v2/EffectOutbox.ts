@@ -41,6 +41,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { forkParked } from "../serverActivation.ts";
 
 import { delegatedRunCap, outboxAdmissionConfig } from "./TurnAdmissionController.ts";
+import { makeStartPriority } from "./StartPriority.ts";
 
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
@@ -248,6 +249,8 @@ export type OrchestrationEffectStatusV2 = typeof OrchestrationEffectStatusV2.Typ
 export const SETTLED_EFFECT_RETENTION = Duration.days(7);
 const PRUNE_BATCH_SIZE = 500;
 const DEFER_LOG_INTERVAL_MS = 60_000;
+const PRIORITY_AGING_MS = 10 * 60_000;
+const RECORDED_WAIT_MS = 5_000;
 const admissionDeferObservations = Metric.counter(
   "t3.orchestration.outbox.admission.defer_observations",
   {
@@ -479,6 +482,44 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         : yield* Effect.promise(() => readGlobalPauseExpiry(policyPath)).pipe(
             Effect.cachedWithTTL(Duration.seconds(1)),
           );
+    const startPriority = makeStartPriority(environment);
+    // The ranked threads, their child threads, and the step threads of the workflow runs those
+    // threads own (`workflow_runs.owner` is `thread:<id>`; a handoff run inherits its parent's).
+    // Resolved ahead of the claim so the claim itself only tests membership.
+    const readStartPriority = yield* Effect.gen(function* () {
+      const priority = yield* Effect.promise(() => startPriority.read(Date.now()));
+      if (priority.threadIds.length === 0) return priority;
+      const rows = yield* sql<{ readonly thread_id: string }>`
+        WITH ranked(id) AS (
+          SELECT value FROM json_each(${JSON.stringify(priority.threadIds)})
+        ), family(id) AS (
+          SELECT id FROM ranked
+          UNION
+          SELECT thread_id FROM orchestration_v2_projection_threads
+          WHERE CASE WHEN json_valid(payload_json)
+              THEN json_extract(payload_json, '$.lineage.rootThreadId') END
+            IN (SELECT id FROM ranked)
+        )
+        SELECT id AS thread_id FROM family
+        UNION
+        SELECT s.thread_id FROM workflow_runs AS r
+        LEFT JOIN workflow_runs AS p ON p.run_id = r.parent_run_id
+        JOIN workflow_steps AS s ON s.run_id = r.run_id
+        WHERE r.ended_at IS NULL
+          AND s.thread_id IS NOT NULL
+          AND COALESCE(r.owner, p.owner) IN (SELECT 'thread:' || id FROM family)
+      `.pipe(
+        Effect.withTracerEnabled(false),
+        Effect.catch((cause) =>
+          Effect.logWarning("Failed to resolve prioritised threads", { cause }).pipe(
+            Effect.as(priority.threadIds.map((thread_id) => ({ thread_id }))),
+          ),
+        ),
+      );
+      return { targets: priority.targets, threadIds: rows.map((row) => row.thread_id) };
+    }).pipe(Effect.cachedWithTTL(Duration.seconds(5)));
+    // Why each held start has been waiting, kept until it is claimed. Lost on restart.
+    const waitReasons = new Map<string, Set<string>>();
     const hostHolds = Effect.fnUntraced(function* (now: DateTime.Utc, lane?: EffectLane) {
       const holds: HostAdmissionHold[] = [];
       if (lane === "titles") return holds;
@@ -1171,7 +1212,23 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             ),
           );
           const yieldsSlot = sql`(${newAutonomousStart} AND candidate.created_at > ${overdueCutoff})`;
-          const first = sql`ORDER BY ${rankStarts ? sql`${yieldsSlot},` : sql``} candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
+          const priority = yield* readStartPriority;
+          // Ranked goals go first; a start that has waited PRIORITY_AGING_MS joins them,
+          // so a busy ranked goal cannot starve the rest.
+          const agingCutoff = DateTime.formatIso(
+            DateTime.subtractDuration(now, Duration.millis(PRIORITY_AGING_MS)),
+          );
+          const priorityOrder =
+            priority.threadIds.length === 0
+              ? sql``
+              : sql`CASE
+                  WHEN candidate.created_at <= ${agingCutoff} THEN 0
+                  WHEN candidate.thread_id IN (
+                    SELECT value FROM json_each(${JSON.stringify(priority.threadIds)})
+                  ) THEN 0
+                  ELSE 1
+                END,`;
+          const first = sql`ORDER BY ${rankStarts ? sql`${yieldsSlot}, ${priorityOrder}` : sql``} candidate.available_at, candidate.created_at, candidate.effect_id LIMIT 1`;
           const demoteDeletedThreadCleanup = lane === undefined || lane === "housekeeping";
           const deletedThreadCleanup = sql`
             candidate.effect_type IN (
@@ -1238,6 +1295,25 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               );
             }
             if (Result.isSuccess(decoded)) {
+              const effect = decoded.success;
+              if (effect.request.type === "provider-turn.start") {
+                const { runId } = effect.request;
+                const reasons = waitReasons.get(runId);
+                waitReasons.delete(runId);
+                const waitedMs = DateTime.toEpochMillis(now) - Date.parse(effect.createdAt);
+                if (reasons !== undefined || waitedMs >= RECORDED_WAIT_MS) {
+                  yield* Effect.promise(() =>
+                    startPriority.recordWait({
+                      at: nowIso,
+                      runId,
+                      threadId: effect.threadId,
+                      waitedMs,
+                      reasons: reasons === undefined ? ["unobserved"] : [...reasons],
+                      priorityTargets: priority.targets,
+                    }),
+                  );
+                }
+              }
               cancellationSignals.set(row.effect_id, Deferred.makeUnsafe<void>());
               return Option.some(decoded.success);
             }
@@ -1278,6 +1354,37 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const now = yield* DateTime.now;
           const host = yield* hostHolds(now, lane);
           const heldByAdmission = admissionHold(now, host, lane);
+          // Observability only: note which caps are holding each pending start right now.
+          if (lane === undefined || lane === "turns") {
+            yield* Effect.gen(function* () {
+              const waiting = yield* sql<{
+                readonly run_id: string;
+                readonly concurrency: number;
+                readonly delegated: number;
+              }>`
+                SELECT
+                  json_extract(candidate.payload_json, '$.runId') AS run_id,
+                  (${concurrencyHold(now)} AND ${deferrableStart}) AS concurrency,
+                  (NOT ${belowDelegatedRunCap(now)}) AS delegated
+                FROM orchestration_v2_effect_outbox AS candidate
+                WHERE candidate.status = 'pending'
+                  AND candidate.effect_type = 'provider-turn.start'
+                  AND candidate.available_at <= ${DateTime.formatIso(now)}
+              `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
+              for (const row of waiting) {
+                const reasons = waitReasons.get(row.run_id) ?? new Set<string>();
+                for (const hold of host) reasons.add(hold.reason);
+                if (row.concurrency) reasons.add("concurrency");
+                if (row.delegated) reasons.add("delegated_cap");
+                if (reasons.size === 0) reasons.add("thread_or_worker_busy");
+                waitReasons.set(row.run_id, reasons);
+              }
+            }).pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Failed to observe turn start waits", { cause }),
+              ),
+            );
+          }
           // A held start is overdue, so without a later deadline idle workers would spin on it.
           let retryAt = Option.none<DateTime.Utc>();
           if (
