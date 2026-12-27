@@ -34,6 +34,7 @@ import {
 import * as NodeOS from "node:os";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -52,6 +53,7 @@ import {
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
 } from "./Adapters/ClaudeAdapterSupport.ts";
 import { withTurnStartLease, withTurnStartReservation } from "../workspace/workspaceLease.ts";
+import { makeStartStages, writeStartStages, type StartStages } from "./StartStageLog.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -961,6 +963,7 @@ export const layer: Layer.Layer<
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
       admissionValid: Effect.Effect<boolean> | undefined,
+      stages: StartStages,
     ) {
       const { runId, threadId } = input;
       const projection = yield* projectionStore.getTurnStartContext(input.threadId, runId);
@@ -972,6 +975,7 @@ export const layer: Layer.Layer<
         return;
       }
       captureStartingRun(run);
+      stages.mark("contextRead");
       const rootNode = projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
       const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
       const providerThread = projection.providerThreads.find(
@@ -1576,6 +1580,7 @@ export const layer: Layer.Layer<
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
         brokenNativeThread && providerThread.nativeThreadRef !== null && !sessionWasLive;
+      stages.mark("sessionOpenBegin");
       const sessionResult = yield* Effect.result(
         providerSessions.open({
           threadId: projection.thread.id,
@@ -1597,6 +1602,7 @@ export const layer: Layer.Layer<
               }),
         }),
       );
+      stages.mark("sessionOpenEnd");
       if (sessionResult._tag === "Failure") {
         const failure = sessionResult.failure;
         const requiresSignIn =
@@ -3587,6 +3593,25 @@ export const layer: Layer.Layer<
         const captureStartingRun = (run: OrchestrationV2Run) => {
           startingRun = run;
         };
+        const clock = yield* Clock.Clock;
+        const stages = makeStartStages(() => clock.currentTimeMillisUnsafe());
+        let stagesWritten = false;
+        // Once per start: when the turn is handed to run execution, or when the start ends first.
+        const recordStages = Effect.suspend(() => {
+          if (stagesWritten) return Effect.void;
+          stagesWritten = true;
+          const entry = {
+            runId: input.runId,
+            threadId: input.threadId,
+            provider: startingRun?.providerInstanceId ?? null,
+            handedToRunExecution: stages.stages.ready !== undefined,
+          };
+          const endedAt = clock.currentTimeMillisUnsafe();
+          // Not awaited: a slow disk must not delay the turn or the start's outcome.
+          return Effect.sync(() => {
+            void writeStartStages(stages, entry, endedAt);
+          });
+        });
         return yield* Effect.gen(function* () {
           // Storage cleanup removes worktrees under the same lease. Only startup
           // holds it; the provider turn runs after it is released.
@@ -3610,6 +3635,7 @@ export const layer: Layer.Layer<
                 (message) => message.id === run.userMessageId && message.createdBy === "agent",
               )
             ) {
+              stages.mark("admissionBegin");
               admission = yield* launches.acquire(
                 run.providerInstanceId,
                 thread.delegatedFrom?.threadId ?? thread.lineage.parentThreadId ?? thread.id,
@@ -3618,6 +3644,7 @@ export const layer: Layer.Layer<
                 run.modelSelection.model,
                 thread.worktreePath === null ? undefined : path.resolve(thread.worktreePath),
               );
+              stages.mark("admissionEnd");
             }
           }
           const cwd =
@@ -3627,8 +3654,12 @@ export const layer: Layer.Layer<
               .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
           // Settling a turn a restart cut off, or moving to a compacted session, changes what a
           // start reads, so it starts again; each can happen once.
-          const startAttempt = start(input, captureStartingRun, admission?.valid);
-          const startSettled = startAttempt.pipe(
+          const startAttempt = start(input, captureStartingRun, admission?.valid, stages);
+          stages.mark("leaseRequested");
+          const startSettled = Effect.suspend(() => {
+            stages.mark("leaseEntered");
+            return startAttempt;
+          }).pipe(
             Effect.filterOrElse(
               (started) => started !== CUT_TURN_SETTLED,
               () => startAttempt,
@@ -3663,6 +3694,8 @@ export const layer: Layer.Layer<
             providerTurn = yield* withLease;
           }
           if (providerTurn !== undefined) {
+            stages.mark("ready");
+            yield* recordStages;
             // Run execution owns finalization after the running write. A later
             // failure must not settle a replacement attempt committed by steering.
             yield* providerTurn.pipe(
@@ -3679,6 +3712,7 @@ export const layer: Layer.Layer<
           }
         }).pipe(
           Effect.scoped,
+          Effect.ensuring(recordStages),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
