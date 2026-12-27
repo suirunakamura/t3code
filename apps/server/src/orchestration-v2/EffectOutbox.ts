@@ -494,15 +494,21 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       );
       if (priority.threadIds.length === 0) return priority;
       const rows = yield* sql<{ readonly thread_id: string }>`
-        WITH ranked(id) AS (
+        WITH RECURSIVE ranked(id) AS (
           SELECT value FROM json_each(${JSON.stringify(priority.threadIds)})
+        ), lineage(id, parent_id, root_id) AS MATERIALIZED (
+          SELECT thread_id,
+            CASE WHEN json_valid(payload_json)
+              THEN json_extract(payload_json, '$.lineage.parentThreadId') END,
+            CASE WHEN json_valid(payload_json)
+              THEN json_extract(payload_json, '$.lineage.rootThreadId') END
+          FROM orchestration_v2_projection_threads
         ), family(id) AS (
           SELECT id FROM ranked
           UNION
-          SELECT thread_id FROM orchestration_v2_projection_threads
-          WHERE CASE WHEN json_valid(payload_json)
-              THEN json_extract(payload_json, '$.lineage.rootThreadId') END
-            IN (SELECT id FROM ranked)
+          SELECT id FROM lineage WHERE root_id IN (SELECT id FROM ranked)
+          UNION
+          SELECT l.id FROM lineage AS l JOIN family AS f ON l.parent_id = f.id
         )
         SELECT id AS thread_id FROM family
         UNION
