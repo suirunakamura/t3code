@@ -10,9 +10,12 @@ const positive = (value: string | undefined, fallback: number): number => {
   return value !== undefined && Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 };
 
-// Starting value, not a measured limit: tune it from observed database waits.
-const DEFAULT_MAX_ACTIVE_DELEGATED_RUNS = 6;
-const DEFAULT_DELEGATED_MAX_WAIT_MS = 600_000;
+// The desktop app forwards only a fixed list of environment names, so these defaults are what runs.
+// With 12 turns / 6 delegated, a 16-core, 64 GB host queued up to 26 starts for up to 13 minutes at
+// load 6-8 (2026-12-27). Host load and free memory holds still apply above these counts.
+const DEFAULT_MAX_CONCURRENT_TURNS = 32;
+const DEFAULT_MAX_ACTIVE_DELEGATED_RUNS = 16;
+const DEFAULT_DELEGATED_MAX_WAIT_MS = 60_000;
 
 const turnCapMaxWaitMs = (env: NodeJS.ProcessEnv) =>
   positive(env.T3_ADMISSION_MAX_WAIT_MS, DEFAULT_DELEGATED_MAX_WAIT_MS);
@@ -39,7 +42,7 @@ const finite = (value: string | undefined, fallback: number): number => {
 };
 
 export const outboxAdmissionConfig = (env: NodeJS.ProcessEnv) => {
-  const maxConcurrentTurns = finite(env.T3_OUTBOX_MAX_CONCURRENT_TURNS, 12);
+  const maxConcurrentTurns = finite(env.T3_OUTBOX_MAX_CONCURRENT_TURNS, DEFAULT_MAX_CONCURRENT_TURNS);
   return {
     load1Threshold: finite(env.T3_OUTBOX_LOAD1_DEFER, 20),
     maxConcurrentTurns:
