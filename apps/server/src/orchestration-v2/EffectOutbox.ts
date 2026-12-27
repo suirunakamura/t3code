@@ -632,6 +632,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         AND n.run_id = r.run_id
         AND json_extract(q.payload_json, '$.responseCapability.type') = 'live'
     )`;
+    // A run whose provider is retrying a lost connection stays `running` for minutes without
+    // doing work, so it does not occupy a slot either. Recovering can exceed a cap for a while.
+    const providerRetrying = sql`EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items i
+      WHERE i.thread_id = r.thread_id
+        AND i.run_id = r.run_id
+        -- The first term repeats the partial index predicate so SQLite uses that index.
+        AND i.status IN ('pending', 'running', 'waiting')
+        AND i.status = 'running'
+        AND i.type = 'error'
+        AND json_extract(i.payload_json, '$.retry') IS NOT NULL
+    )`;
     // A `starting` run occupies a slot once its start is claimed. One being restarted does so
     // from the moment the restart is queued, because its old provider turn is still running.
     const startingRunHoldsSlot = sql`r.run_id IN (
@@ -647,7 +659,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         SELECT r.run_id FROM orchestration_v2_projection_runs r
         WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
           AND (
-            (r.status = 'running' AND NOT ${awaitingAnswer})
+            (r.status = 'running' AND NOT ${awaitingAnswer} AND NOT ${providerRetrying})
             OR (r.status = 'starting' AND ${startingRunHoldsSlot})
           )
           AND ${exceptRunId === undefined ? sql`1 = 1` : sql`r.run_id != ${exceptRunId}`}
@@ -711,7 +723,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       -- The first term repeats the partial index predicate so SQLite uses that index.
       WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
         AND (
-          (r.status = 'running' AND NOT ${awaitingAnswer})
+          (r.status = 'running' AND NOT ${awaitingAnswer} AND NOT ${providerRetrying})
           OR (r.status = 'starting' AND ${startingRunHoldsSlot})
         )
         AND json_extract(m.payload_json, '$.createdBy') != 'user'
