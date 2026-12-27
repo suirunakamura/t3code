@@ -189,12 +189,8 @@ const untypedResult = (value: unknown): Effect.Effect<Schema.Json> => {
 };
 
 /**
- * One journaled action of the step `name`: it happens once, and a replay returns what it stored.
- * A failure marks the step failed and pauses the run here; resuming the run executes it again.
- */
-/**
  * Where the fiber that interrupted a step was: its span names, innermost first. Empty when the
- * interrupter ran outside any span.
+ * cause carries no span, which does not tell where the interrupter ran.
  */
 const interrupters = (cause: Cause.Cause<unknown>) => {
   const found = new Set<string>();
@@ -229,6 +225,10 @@ export const recordAttemptFailure = (
       : text(Cause.squash(cause)),
   );
 
+/**
+ * One journaled action of the step `name`: it happens once, and a replay returns what it stored.
+ * A failure marks the step failed and pauses the run here; resuming the run executes it again.
+ */
 export const journaled = <A, I, E>(
   run: RunContext["Service"],
   name: string,
