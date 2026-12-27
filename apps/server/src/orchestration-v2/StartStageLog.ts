@@ -27,11 +27,24 @@ export const makeStartStages = (nowMs: () => number) => {
 
 export type StartStages = ReturnType<typeof makeStartStages>;
 
-export const writeStartStages = async (
+// Writes run one at a time so two slow starts cannot rotate the file over each other.
+let pendingWrite: Promise<void> = Promise.resolve();
+
+export const writeStartStages = (
   record: StartStages,
   entry: Readonly<Record<string, unknown>>,
   endedAt: number,
   environment: Readonly<Record<string, string | undefined>> = process.env,
+) => {
+  pendingWrite = pendingWrite.then(() => append(record, entry, endedAt, environment));
+  return pendingWrite;
+};
+
+const append = async (
+  record: StartStages,
+  entry: Readonly<Record<string, unknown>>,
+  endedAt: number,
+  environment: Readonly<Record<string, string | undefined>>,
 ) => {
   const totalMs = endedAt - record.startedAt;
   if (totalMs < SLOW_START_MS) return;

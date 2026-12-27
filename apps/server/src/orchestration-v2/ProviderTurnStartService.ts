@@ -3598,17 +3598,19 @@ export const layer: Layer.Layer<
         let stagesWritten = false;
         // Once per start: when the turn is handed to run execution, or when the start ends first.
         const recordStages = Effect.suspend(() => {
-          if (stagesWritten || startingRun === undefined) return Effect.void;
+          if (stagesWritten) return Effect.void;
           stagesWritten = true;
           const entry = {
             runId: input.runId,
             threadId: input.threadId,
-            provider: startingRun.providerInstanceId,
-            reachedProvider: stages.stages.ready !== undefined,
+            provider: startingRun?.providerInstanceId ?? null,
+            handedToRunExecution: stages.stages.ready !== undefined,
           };
-          return Effect.promise(() =>
-            writeStartStages(stages, entry, clock.currentTimeMillisUnsafe()),
-          );
+          const endedAt = clock.currentTimeMillisUnsafe();
+          // Not awaited: a slow disk must not delay the turn or the start's outcome.
+          return Effect.sync(() => {
+            void writeStartStages(stages, entry, endedAt);
+          });
         });
         return yield* Effect.gen(function* () {
           // Storage cleanup removes worktrees under the same lease. Only startup
