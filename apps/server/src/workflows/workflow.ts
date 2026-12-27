@@ -192,6 +192,25 @@ const untypedResult = (value: unknown): Effect.Effect<Schema.Json> => {
  * One journaled action of the step `name`: it happens once, and a replay returns what it stored.
  * A failure marks the step failed and pauses the run here; resuming the run executes it again.
  */
+/**
+ * Where the fiber that interrupted a step was: its span names, innermost first. Empty when the
+ * interrupter ran outside any span.
+ */
+const interrupters = (cause: Cause.Cause<unknown>) => {
+  const found = new Set<string>();
+  for (const reason of cause.reasons) {
+    if (!Cause.isInterruptReason(reason)) continue;
+    const names: string[] = [];
+    let frame = Context.getOrUndefined(
+      Cause.reasonAnnotations(reason),
+      Cause.InterruptorStackTrace,
+    );
+    for (; frame !== undefined && names.length < 6; frame = frame.parent) names.push(frame.name);
+    if (names.length > 0) found.add(names.join(" < "));
+  }
+  return [...found].join("; ");
+};
+
 /** Close a particular try before the caller's retry or recovery can start a new one. */
 export const recordAttemptFailure = (
   store: WorkflowStore.WorkflowStore["Service"],
@@ -205,7 +224,9 @@ export const recordAttemptFailure = (
     name,
     attempt,
     Cause.hasInterruptsOnly(cause) ? "aborted" : "failed",
-    text(Cause.squash(cause)),
+    Cause.hasInterruptsOnly(cause)
+      ? `${text(Cause.squash(cause))} (interrupted from: ${interrupters(cause) || "no span"})`
+      : text(Cause.squash(cause)),
   );
 
 export const journaled = <A, I, E>(
