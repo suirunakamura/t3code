@@ -1,0 +1,62 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Append to an optional host file without adding a platform service dependency.
+import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Resolve optional host paths without a platform service dependency.
+import * as NodePath from "node:path";
+
+const SLOW_START_MS = 2_000;
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Milliseconds since the start effect began, per stage, for one provider turn start.
+ * Trace spans rotate within minutes, so slow starts are also appended to
+ * `turn_start_stages.jsonl` in the host state directory when that directory exists.
+ */
+export const makeStartStages = (nowMs: () => number) => {
+  const startedAt = nowMs();
+  const stages: Record<string, number> = {};
+  return {
+    startedAt,
+    stages,
+    /** The first time a stage is reached wins; a restarted attempt does not move it. */
+    mark: (stage: string) => {
+      stages[stage] ??= nowMs() - startedAt;
+    },
+  };
+};
+
+export type StartStages = ReturnType<typeof makeStartStages>;
+
+export const writeStartStages = async (
+  record: StartStages,
+  entry: Readonly<Record<string, unknown>>,
+  endedAt: number,
+  environment: Readonly<Record<string, string | undefined>> = process.env,
+) => {
+  const totalMs = endedAt - record.startedAt;
+  if (totalMs < SLOW_START_MS) return;
+  const stateDir =
+    environment.MACCTL_STATE_DIR?.trim() ||
+    NodePath.join(NodeOS.homedir(), ".t3", "ops-state", "macctl");
+  const path = NodePath.join(stateDir, "turn_start_stages.jsonl");
+  try {
+    // Never create the state directory: hosts without it keep no file.
+    await NodeFSP.access(stateDir);
+    const size = await NodeFSP.stat(path).then(
+      (stats) => stats.size,
+      () => 0,
+    );
+    if (size > MAX_LOG_BYTES) await NodeFSP.rename(path, `${path}.1`);
+    await NodeFSP.appendFile(
+      path,
+      `${JSON.stringify({
+        at: new Date(record.startedAt).toISOString(),
+        ...entry,
+        totalMs,
+        stagesMs: record.stages,
+      })}\n`,
+    );
+  } catch {
+    // Observability only; never fail a turn start over it.
+  }
+};
