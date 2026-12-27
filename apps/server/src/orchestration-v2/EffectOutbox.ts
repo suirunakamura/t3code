@@ -503,6 +503,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             CASE WHEN json_valid(payload_json)
               THEN json_extract(payload_json, '$.lineage.rootThreadId') END
           FROM orchestration_v2_projection_threads
+          -- Matches the covering active-shell index, so no thread payload is parsed.
+          WHERE deleted_at IS NULL AND archived_at IS NULL
         ), family(id) AS (
           SELECT id FROM ranked
           UNION
