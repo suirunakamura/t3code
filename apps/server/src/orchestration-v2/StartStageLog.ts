@@ -1,12 +1,12 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- One id per server boot, outside any Effect.
-import { randomUUID } from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Append to an optional host file without adding a platform service dependency.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Resolve optional host paths without a platform service dependency.
 import * as NodePath from "node:path";
 
-const serverBootId = randomUUID();
+const serverBootId = NodeCrypto.randomUUID();
 const SLOW_START_MS = 2_000;
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
