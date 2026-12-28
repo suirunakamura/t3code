@@ -497,6 +497,17 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             Effect.cachedWithTTL(Duration.seconds(1)),
           );
     const startPriority = makeStartPriority(environment);
+    // Held starts all become claimable the moment a hold clears, and no worker reliably sees that
+    // moment, so autonomous starts are always at least this far apart. 0 turns the spacing off.
+    const releaseIntervalSetting = Number(
+      environment.T3_OUTBOX_HELD_RELEASE_INTERVAL_MS?.trim() || "2000",
+    );
+    const releaseIntervalMs =
+      Number.isFinite(releaseIntervalSetting) && releaseIntervalSetting > 0
+        ? releaseIntervalSetting
+        : 0;
+    let nextReleaseAt = 0;
+    const isPacing = (nowMs: number) => nowMs < nextReleaseAt;
     // The ranked threads, their child threads, and the step threads of the workflow runs those
     // threads own (`workflow_runs.owner` is `thread:<id>`; a handoff run inherits its parent's).
     // Resolved ahead of the claim so the claim itself only tests membership.
@@ -1286,11 +1297,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const nowIso = DateTime.formatIso(now);
           const host = yield* hostHolds(now, lane);
           const heldByAdmission = admissionHold(now, host, lane);
-          const eligible = sql`
+          const eligible = (pacing: boolean) => sql`
             FROM orchestration_v2_effect_outbox AS candidate
             WHERE ${claimableCandidatePredicate(host, nowIso, excludeRestartContinuations, lane, delegateFilter)}
               AND ${belowDelegatedRunCap(now)}
               AND NOT ${heldByAdmission}
+              AND ${pacing ? sql`NOT ${deferrableStart}` : sql`1 = 1`}
               AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
           `;
           // Ranking makes a claim read every eligible start instead of stopping at the oldest.
@@ -1342,7 +1354,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             )
           `;
           // Idle claims return empty; tracing their full SQL on every poll overwhelms useful traces.
-          const claimStatement = sql<EffectRow>`
+          const claimStatement = (pacing: boolean) => sql<EffectRow>`
             UPDATE orchestration_v2_effect_outbox
             SET
               status = 'running',
@@ -1357,16 +1369,16 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 demoteDeletedThreadCleanup
                   ? sql`
                       SELECT COALESCE((
-                        SELECT candidate.effect_id ${eligible}
+                        SELECT candidate.effect_id ${eligible(pacing)}
                           AND oldest.cleanup AND NOT (${deletedThreadCleanup})
                         ${first}
                       ), oldest.effect_id)
                       FROM (
                         SELECT candidate.effect_id, (${deletedThreadCleanup}) AS cleanup
-                        ${eligible} ${first}
+                        ${eligible(pacing)} ${first}
                       ) AS oldest
                     `
-                  : sql`SELECT candidate.effect_id ${eligible} ${first}`
+                  : sql`SELECT candidate.effect_id ${eligible(pacing)} ${first}`
               }
             )
             RETURNING *
@@ -1374,19 +1386,41 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           // The bypass check shares the claim's transaction, so no other write can change the
           // counts between admitting the start and recording how it got in.
           const claim = Effect.gen(function* () {
-            const rows = yield* claimStatement;
+            const claimNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+            const rows = yield* claimStatement(claimsStarts && isPacing(claimNowMs));
             const row = rows[0];
             if (row === undefined) return undefined;
+            let spaced = false;
+            if (
+              claimsStarts &&
+              row.effect_type === "provider-turn.start" &&
+              releaseIntervalMs > 0
+            ) {
+              const paced = yield* sql<{ readonly paced: number }>`
+                SELECT ${deferrableStart} AS paced
+                FROM orchestration_v2_effect_outbox AS candidate
+                WHERE candidate.effect_id = ${row.effect_id}
+              `;
+              spaced = paced[0]?.paced === 1;
+              // Reserved before the commit so the next claim already sees it.
+              if (spaced) {
+                nextReleaseAt = DateTime.toEpochMillis(yield* DateTime.now) + releaseIntervalMs;
+              }
+            }
             const decoded = yield* Effect.result(rowToEffect(row));
             const bypassed = Result.isSuccess(decoded)
               ? yield* findCapBypasses(decoded.success, lane)
               : [];
-            return { row, decoded, bypassed };
+            return { row, decoded, bypassed, spaced };
           });
           while (true) {
             const claimed = yield* sql.withTransaction(claim).pipe(Effect.withTracerEnabled(false));
             if (claimed === undefined) return Option.none();
-            const { row, decoded, bypassed } = claimed;
+            const { row, decoded, bypassed, spaced } = claimed;
+            // Counted again from the commit, so a slow one does not shorten the gap.
+            if (spaced) {
+              nextReleaseAt = DateTime.toEpochMillis(yield* DateTime.now) + releaseIntervalMs;
+            }
             for (const entry of bypassed) {
               yield* Effect.logWarning(
                 "Admitted a turn start over a full cap after the wait window",
@@ -1518,8 +1552,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               ),
             );
           }
+          const pacing =
+            (lane === undefined || lane === "turns") && isPacing(DateTime.toEpochMillis(now));
           // A held start is overdue, so without a later deadline idle workers would spin on it.
-          let retryAt = Option.none<DateTime.Utc>();
+          let retryAt = pacing
+            ? Option.some(DateTime.makeUnsafe(nextReleaseAt))
+            : Option.none<DateTime.Utc>();
           if (
             (lane === undefined || lane === "turns") &&
             (host.length > 0 || maxConcurrentTurns > 0)
@@ -1535,7 +1573,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               LIMIT 1
             `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
             if (held[0] !== undefined) {
-              retryAt = Option.some(DateTime.add(now, { milliseconds: retryMs }));
+              const capRetryAt = DateTime.add(now, { milliseconds: retryMs });
+              if (Option.isNone(retryAt) || DateTime.isLessThan(capRetryAt, retryAt.value)) {
+                retryAt = Option.some(capRetryAt);
+              }
               const holds: AdmissionHold[] = [...host];
               if (held[0].concurrency)
                 holds.push({
@@ -1593,6 +1634,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE ${claimableCandidatePredicate(host, undefined, false, lane, delegateFilter)}
               AND ${belowDelegatedRunCap(now)}
               AND NOT ${heldByAdmission}
+              AND ${pacing ? sql`NOT ${deferrableStart}` : sql`1 = 1`}
             ORDER BY candidate.available_at, candidate.created_at, candidate.effect_id
             LIMIT 1
           `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
