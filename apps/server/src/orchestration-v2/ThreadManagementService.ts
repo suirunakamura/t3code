@@ -115,6 +115,10 @@ export function withCreationProvenance(
       } = command;
       return { ...rest, ...provenance };
     }
+    case "thread.stop":
+    case "run.interrupt":
+    case "queued-run.cancel":
+      return { ...command, stopActor: provenance.creationSource };
     case "message.dispatch":
     case "runtime-request.respond":
     case "thread.fork":
@@ -238,6 +242,7 @@ export interface ThreadManagementInterruptInput {
   /** Target the current restart continuation of the named run. */
   readonly followRestart?: boolean;
   readonly reason?: string;
+  readonly stopActor?: string;
 }
 
 export type ThreadManagementInterruptResult =
@@ -619,6 +624,7 @@ export interface ThreadManagementServiceShape {
   >;
   readonly stopDelegatedTasks: (input: {
     readonly remoteDispatch?: Orchestrator.OrchestratorV2["Service"]["dispatch"];
+    readonly stopActor?: string | undefined;
     readonly threadId: ThreadId;
     readonly commandId: CommandId;
     readonly reason?: string | undefined;
@@ -1743,6 +1749,7 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         commandId: input.commandId,
         runId: explicitRun.id,
+        ...(input.stopActor === undefined ? {} : { stopActor: input.stopActor }),
         ...(input.reason === undefined ? {} : { reason: input.reason }),
       });
       if (result.dispatch !== undefined) {
@@ -1773,6 +1780,8 @@ const make = Effect.gen(function* () {
         commandId: input.commandId,
         threadId: input.threadId,
         runId: explicitRun.id,
+        ...(input.stopActor === undefined ? {} : { stopActor: input.stopActor }),
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
       });
       return { type: "interrupt_requested", run: explicitRun, dispatch } as const;
     }
@@ -1797,6 +1806,7 @@ const make = Effect.gen(function* () {
       commandId: input.commandId,
       threadId: input.threadId,
       runId: interruptibleRun.id,
+      ...(input.stopActor === undefined ? {} : { stopActor: input.stopActor }),
       ...(input.reason === undefined ? {} : { reason: input.reason }),
     });
     return { type: "interrupt_requested", run: interruptibleRun, dispatch } as const;
@@ -1883,6 +1893,7 @@ const make = Effect.gen(function* () {
                 threadId: input.threadId,
                 runId: run.id,
                 reason: FORCE_STOP_REASON,
+                stopActor: "force-stop",
                 allowAlreadySettled: true,
               })
             : orchestrator.dispatch({
@@ -1892,6 +1903,7 @@ const make = Effect.gen(function* () {
                 providerThreadId: providerTurn.providerThreadId,
                 providerTurnId: providerTurn.id,
                 reason: FORCE_STOP_REASON,
+                stopActor: "force-stop",
               });
       }
       const ownProviderThreadIds = providerThreads.flatMap((providerThread) =>
@@ -2284,11 +2296,17 @@ const make = Effect.gen(function* () {
             commandId: CommandId.make(`${input.commandId}:stop:${threadId}`),
             threadId,
             stopDelegatedTasks: false,
+            ...(input.stopActor === undefined ? {} : { stopActor: input.stopActor }),
             ...(input.reason === undefined ? {} : { reason: input.reason }),
           });
         }
         if (hasAppOwnedChildren) {
-          yield* stopDelegatedTasks({ threadId, commandId: input.commandId, reason: input.reason });
+          yield* stopDelegatedTasks({
+            threadId,
+            commandId: input.commandId,
+            reason: input.reason,
+            stopActor: input.stopActor,
+          });
         }
       }).pipe(
         Effect.catch((error) =>

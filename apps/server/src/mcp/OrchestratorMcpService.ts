@@ -3674,6 +3674,7 @@ const make = Effect.gen(function* () {
           threadId: childThreadId,
           stopDelegatedTasks: false,
           reason,
+          stopActor: scope.thread.threadId,
         };
         yield* threadManagement
           .cancelDelegatedTask({
@@ -3685,6 +3686,7 @@ const make = Effect.gen(function* () {
                 threadId: childThreadId,
                 commandId,
                 reason,
+                stopActor: scope.thread.threadId,
                 remoteDispatch,
               }),
           })
@@ -3724,6 +3726,8 @@ const make = Effect.gen(function* () {
               }),
               threadId: childThreadId,
               runId: run.id,
+              stopActor: scope.thread.threadId,
+              reason,
             })
             .pipe(Effect.mapError(threadManagementFailure));
         }
@@ -4454,12 +4458,14 @@ const make = Effect.gen(function* () {
             // Descendants are stopped below, under the same mode limit, not by the orchestrator.
             stopDelegatedTasks: false,
             reason,
+            stopActor: scope.thread?.threadId ?? scope.client?.label ?? "mcp",
           });
           // A retry with the same clientRequestId repeats only the stops that failed.
           yield* threadManagement.stopDelegatedTasks({
             threadId: input.threadId,
             commandId,
             reason,
+            stopActor: scope.thread?.threadId ?? scope.client?.label ?? "mcp",
           });
           return stopped;
         }).pipe(
@@ -4528,6 +4534,7 @@ const make = Effect.gen(function* () {
           threadId: input.threadId,
           ...(input.runId === undefined ? {} : { runId: input.runId }),
           reason: agentStopReason(input.reason),
+          stopActor: scope.thread?.threadId ?? scope.client?.label ?? "mcp",
         })
         .pipe(
           Effect.mapError((error) =>

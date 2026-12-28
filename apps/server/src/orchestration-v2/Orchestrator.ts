@@ -898,6 +898,7 @@ function delegatedTasksStopEffect(command: {
   readonly commandId: CommandId;
   readonly threadId: ThreadId;
   readonly reason?: string | undefined;
+  readonly stopActor?: string | undefined;
 }): PendingOrchestrationEffectV2 {
   return {
     id: `effect:${command.commandId}:delegated-tasks.stop`,
@@ -905,6 +906,7 @@ function delegatedTasksStopEffect(command: {
     threadId: command.threadId,
     request: {
       type: "delegated-tasks.stop",
+      ...(command.stopActor === undefined ? {} : { stopActor: command.stopActor }),
       ...(command.reason === undefined ? {} : { reason: command.reason }),
     },
   };
@@ -1457,6 +1459,7 @@ function queuedRunCancellationEvents(
   projection: Pick<OrchestrationV2ThreadProjection, "nodes" | "attempts">,
   run: OrchestrationV2Run,
   now: DateTime.Utc,
+  stopCause: NonNullable<OrchestrationV2Run["stopCause"]>,
 ): ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">> {
   const rootNode = projection.nodes.find((node) => node.id === run.rootNodeId);
   const attempt = projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
@@ -1468,7 +1471,7 @@ function queuedRunCancellationEvents(
       ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
       providerInstanceId: run.providerInstanceId,
       occurredAt: now,
-      payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+      payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now, stopCause },
     },
   ];
   if (attempt !== undefined && rootNode !== undefined) {
@@ -2646,7 +2649,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly now: DateTime.Utc;
     }) {
       const emitEvent = emit(input.events, input.command);
-      for (const event of queuedRunCancellationEvents(input.projection, input.run, input.now)) {
+      for (const event of queuedRunCancellationEvents(input.projection, input.run, input.now, {
+        actor: (input.command.type === "queued-run.cancel" && input.command.stopActor) || "server",
+        reason: (input.command.type === "queued-run.cancel" && input.command.reason)
+          || (input.command.type === "queued-run.cancel" ? "Queued run cancelled" : input.command.type),
+      })) {
         yield* emitEvent(event);
       }
     },
@@ -2840,6 +2847,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command: {
           type: "queued-run.cancel",
           commandId: CommandId.make(`command:system:stale-question:${run.id}`),
+          stopActor: "delegated-task-question",
+          reason: "Discarded a stale delegated question wake",
           threadId: projection.thread.id,
           runId: run.id,
         },
@@ -2899,7 +2908,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         isStalePullRequestWatchWake(projection, storedQueuedRun)
       ) {
         yield* writeSystemEvents(
-          queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
+          queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now, {
+            actor: "pull-request-watch",
+            reason: "Discarded a wake for pull requests the thread no longer watches",
+          }),
         );
         projection = yield* readCommandProjection(threadId, recentRuns);
         storedQueuedRun = nextQueuedRun(projection);
@@ -6639,6 +6651,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           status: "cancelled" as const,
           queuePosition: null,
           completedAt: now,
+          stopCause: { actor: "thread-archive", reason: "The thread was archived" },
         };
         cancelledRuns.set(run.id, cancelled);
         yield* emitEvent({
@@ -15280,6 +15293,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const { delegatedCompletion: _delegatedCompletion, ...runWithoutDelegatedCompletion } = run;
+    const settlement = input.command;
     yield* emitEvent({
       ...base,
       type: "run.updated",
@@ -15287,6 +15301,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...runWithoutDelegatedCompletion,
         status: "interrupted",
         completedAt: input.now,
+        ...(settlement.stopActor === undefined || settlement.reason === undefined
+          ? {}
+          : { stopCause: { actor: settlement.stopActor, reason: settlement.reason } }),
       },
     });
     const scopeId = rootNode.checkpointScopeId;
@@ -15375,6 +15392,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedAt: now,
         type: "run_interrupt_request",
         message: command.reason ?? RUN_STOPPED_BY_USER_REASON,
+        stopCause: {
+          actor: command.stopActor ?? "unknown",
+          reason: command.reason ?? "Stop requested without a reason",
+        },
         ...(input.failed ? { interruptFailed: true } : {}),
       },
     });
@@ -15537,6 +15558,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             commandId: input.command.commandId,
             threadId: thread.id,
             runId: run.id,
+            stopActor: input.command.stopActor ?? "unknown",
+            reason: input.command.reason ?? "Discarded a buffered message when stopping the thread",
           },
           input.events,
         );
@@ -16053,6 +16076,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       updatedAt: now,
       type: "run_interrupt_request",
       message: command.reason ?? RUN_STOPPED_BY_USER_REASON,
+      stopCause: {
+        actor: command.stopActor ?? "unknown",
+        reason: command.reason ?? "Stop requested without a reason",
+      },
     };
 
     const otherProviderInterrupts: Array<PendingOrchestrationEffectV2> = [];
@@ -16662,6 +16689,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: target.id,
             holdQueue: true,
             ...(command.reason === undefined ? {} : { reason: command.reason }),
+            ...(command.stopActor === undefined ? {} : { stopActor: command.stopActor }),
           },
           interruptEvents,
           interruptEffects,
@@ -19478,6 +19506,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               commandId: command.commandId,
               threadId: command.threadId,
               runId: run.id,
+              ...(command.reason === undefined ? {} : { reason: command.reason }),
+              ...(command.stopActor === undefined ? {} : { stopActor: command.stopActor }),
             });
             return { run, dispatch };
           }

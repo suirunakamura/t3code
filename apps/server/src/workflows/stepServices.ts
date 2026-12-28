@@ -104,7 +104,7 @@ export type StartRun = (
   },
 ) => Effect.Effect<{ readonly runId: string }, WorkflowError>;
 
-export type CancelRun = (runId: string, reason: string) => Effect.Effect<void, WorkflowError>;
+export type CancelRun = (runId: string, reason: string, actor?: string) => Effect.Effect<void, WorkflowError>;
 export type WithdrawQuestion = (
   runId: string,
   name: string,
@@ -274,7 +274,7 @@ export const forStep = (
             );
           }
           const engine = yield* engineOf(link);
-          return yield* engine.cancel(target, reason ?? `cancelled by run ${runId}`);
+          return yield* engine.cancel(target, reason ?? "Cancelled by another workflow", `workflow:${runId}`);
         }),
         withdraw: Effect.fn("Runs.withdraw")(function* (target, wait, reason) {
           const engine = yield* engineOf(link);

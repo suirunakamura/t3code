@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Append to an optional host file without adding a platform service dependency.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Resolve optional host paths without a platform service dependency.
 import * as NodePath from "node:path";
 
+const serverBootId = randomUUID();
 const SLOW_START_MS = 2_000;
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
@@ -18,6 +20,7 @@ export const makeStartStages = (nowMs: () => number) => {
   return {
     startedAt,
     stages,
+    firstOutput: undefined as ((at: number) => void) | undefined,
     /** The first time a stage is reached wins; a restarted attempt does not move it. */
     mark: (stage: string) => {
       stages[stage] ??= nowMs() - startedAt;
@@ -36,7 +39,9 @@ export const writeStartStages = (
   endedAt: number,
   environment: Readonly<Record<string, string | undefined>> = process.env,
 ) => {
-  pendingWrite = pendingWrite.then(() => append(record, entry, endedAt, environment));
+  pendingWrite = pendingWrite
+    .then(() => append(record, entry, endedAt, environment))
+    .catch(() => undefined);
   return pendingWrite;
 };
 
@@ -65,6 +70,7 @@ const append = async (
       `${JSON.stringify({
         at: new Date(record.startedAt).toISOString(),
         ...entry,
+        serverBootId,
         totalMs,
         stagesMs: record.stages,
       })}\n`,

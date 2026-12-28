@@ -1255,7 +1255,13 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
       yield* Activity.make({
         name: "run/end",
         execute: Effect.andThen(
-          store.runEnded(runId, outcome.outcome, outcome.reason ?? null, outcome.value),
+          store.runEnded(
+            runId,
+            outcome.outcome,
+            outcome.reason ?? null,
+            outcome.value,
+            outcome.outcome === "stopped" ? `workflow:${runId}` : undefined,
+          ),
           // What it still held, as a run that stops inside `within` does, goes to the next.
           Effect.suspend(() => link.current?.placesFreed ?? Effect.void),
         ),

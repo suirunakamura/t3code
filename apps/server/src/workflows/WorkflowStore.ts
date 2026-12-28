@@ -310,6 +310,7 @@ export class WorkflowStore extends Context.Service<
       status: "completed" | "stopped" | "skipped" | "cancelled",
       detail: string | null,
       result: Schema.Json,
+      stopActor?: string,
     ) => Effect.Effect<boolean>;
     readonly runTitle: (runId: string, title: string) => Effect.Effect<void>;
     /** The run's tags from now on, in place of any it had. */
@@ -1091,7 +1092,7 @@ export const make = Effect.gen(function* () {
         ),
       );
     }),
-    runEnded: Effect.fn("WorkflowStore.runEnded")(function* (runId, status, detail, result) {
+    runEnded: Effect.fn("WorkflowStore.runEnded")(function* (runId, status, detail, result, stopActor) {
       const at = yield* now;
       const resultJson = jsonText(result);
       // False when another outcome was recorded first: the run ended some other way.
@@ -1101,6 +1102,7 @@ export const make = Effect.gen(function* () {
             const rows = yield* sql`
               UPDATE workflow_runs
               SET status = ${status}, detail = ${detail}, result_json = ${resultJson},
+                  stop_actor = ${stopActor ?? null},
                   pauses = 0, updated_at = ${at}, ended_at = ${at},
                   -- Only a cancelled run's cleanup reads it again; a skipped one has nothing to undo.
                   input_json = CASE

@@ -593,7 +593,12 @@ export const layer: Layer.Layer<
           ...(rootNode === undefined ? {} : { nodeId: rootNode.id }),
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: { ...run, status: "rolled_back", completedAt: now },
+          payload: {
+                  ...run,
+                  status: "rolled_back",
+                  completedAt: now,
+                  stopCause: { actor: "provider", reason: "The provider rewound its native turn history" },
+                },
         });
         if (rootNode !== undefined) {
           events.push({

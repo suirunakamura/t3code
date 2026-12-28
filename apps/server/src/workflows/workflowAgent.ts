@@ -200,7 +200,7 @@ export const settleTurn = Effect.fn("workflow.agent.settle")(function* ({
     // A stop that still fails pauses the run, so resuming tries the stop again. A step that
     // returns its failure says the turn may still be running.
     const stopping = agents
-      .interrupt({ ...threadOf, turnId: turn.turnId })
+      .interrupt({ ...threadOf, turnId: turn.turnId }, { reason: `Workflow step exceeded its ${Duration.format(limit)} time limit` })
       .pipe(Effect.retry({ times: 2 }));
     const stop: "stopped" | "ended" | "failed" = yield* watch.onFailure === "pause"
       ? stopping
@@ -503,7 +503,7 @@ const attempt = Effect.fn("workflow.agent")(function* <A, I>(
         `agent/${name}/${round}/stop`,
         Schema.Boolean,
         agents
-          .interrupt({ ...threadOf(lost), turnId: lost.turnId })
+          .interrupt({ ...threadOf(lost), turnId: lost.turnId }, { reason: "Workflow step was superseded during recovery" })
           .pipe(
             Effect.retry({ times: 2 }),
             Effect.as(true),

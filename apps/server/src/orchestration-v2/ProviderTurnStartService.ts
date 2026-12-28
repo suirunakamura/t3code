@@ -955,6 +955,8 @@ export const layer: Layer.Layer<
       );
     });
 
+    let activeRunExecutions = 0;
+
     const start = Effect.fn("orchestrationV2.providerTurnStart.start")(function* (
       input: {
         readonly threadId: ThreadId;
@@ -3582,6 +3584,7 @@ export const layer: Layer.Layer<
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
+        onFirstOutput: stages.firstOutput,
       });
     });
 
@@ -3595,23 +3598,42 @@ export const layer: Layer.Layer<
         };
         const clock = yield* Clock.Clock;
         const stages = makeStartStages(() => clock.currentTimeMillisUnsafe());
+        // In-process root runs handed to execution and still in flight. Queued
+        // runs, start effects waiting for a lease and other hosts are excluded.
+        const activeRunCountAtStart = activeRunExecutions;
         let stagesWritten = false;
-        // Once per start: when the turn is handed to run execution, or when the start ends first.
-        const recordStages = Effect.suspend(() => {
-          if (stagesWritten) return Effect.void;
+        let startupEndedAt: number | undefined;
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        // Keep the original start duration. Write one row when output arrives, the run
+        // ends, or the observation deadline expires, without awaiting any log I/O.
+        const recordStages = (firstOutputAt?: number, missing = "no_assistant_output") => {
+          if (stagesWritten) return;
           stagesWritten = true;
-          const entry = {
-            runId: input.runId,
-            threadId: input.threadId,
-            provider: startingRun?.providerInstanceId ?? null,
-            handedToRunExecution: stages.stages.ready !== undefined,
-          };
-          const endedAt = clock.currentTimeMillisUnsafe();
-          // Not awaited: a slow disk must not delay the turn or the start's outcome.
-          return Effect.sync(() => {
-            void writeStartStages(stages, entry, endedAt);
-          });
-        });
+          if (deadline !== undefined) clearTimeout(deadline);
+          try {
+            void writeStartStages(
+              stages,
+              {
+                runId: input.runId,
+                threadId: input.threadId,
+                provider: startingRun?.providerInstanceId ?? null,
+                handedToRunExecution: stages.stages.ready !== undefined,
+                activeRunCountAtStart,
+                ...(startingRun === undefined
+                  ? { receivedAtUnavailable: "run_not_loaded" }
+                  : { receivedAt: DateTime.formatIso(startingRun.requestedAt) }),
+                dbLockWaitUnavailable: "sqlite_lock_wait_not_exposed",
+                ...(firstOutputAt === undefined
+                  ? { firstOutputAtUnavailable: missing }
+                  : { firstOutputAt: new Date(firstOutputAt).toISOString() }),
+              },
+              startupEndedAt ?? clock.currentTimeMillisUnsafe(),
+            );
+          } catch {
+            // A diagnostic failure must not stop a turn or its event stream.
+          }
+        };
+        stages.firstOutput = recordStages;
         return yield* Effect.gen(function* () {
           // Storage cleanup removes worktrees under the same lease. Only startup
           // holds it; the provider turn runs after it is released.
@@ -3695,10 +3717,19 @@ export const layer: Layer.Layer<
           }
           if (providerTurn !== undefined) {
             stages.mark("ready");
-            yield* recordStages;
+            startupEndedAt = clock.currentTimeMillisUnsafe();
+            deadline = setTimeout(
+              () => recordStages(undefined, "output_observation_timeout"),
+              60_000,
+            );
+            deadline.unref();
+            activeRunExecutions += 1;
             // Run execution owns finalization after the running write. A later
             // failure must not settle a replacement attempt committed by steering.
             yield* providerTurn.pipe(
+              Effect.ensuring(Effect.sync(() => {
+                activeRunExecutions -= 1;
+              })),
               Effect.catchCauseIf(
                 (cause) => !Cause.hasInterruptsOnly(cause),
                 (cause) =>
@@ -3712,7 +3743,9 @@ export const layer: Layer.Layer<
           }
         }).pipe(
           Effect.scoped,
-          Effect.ensuring(recordStages),
+          Effect.ensuring(Effect.sync(() =>
+            recordStages(undefined, startupEndedAt === undefined ? "start_not_handed_off" : undefined),
+          )),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>
