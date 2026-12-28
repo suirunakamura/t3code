@@ -127,7 +127,7 @@ export class Workflows extends Context.Service<
     ) => Effect.Effect<void, WorkflowInputError>;
     /** Run a paused run's failed step again. */
     readonly resume: (runId: string) => Effect.Effect<void, WorkflowError>;
-    readonly cancel: (runId: string, reason?: string, actor?: string) => Effect.Effect<void, WorkflowError>;
+    readonly cancel: (runId: string, reason?: string) => Effect.Effect<void, WorkflowError>;
     /**
      * End a run's open question unanswered, as its timeout would: its `ask` returns `None` and the
      * run goes on. `not_open` when the question was answered, timed out or never asked.

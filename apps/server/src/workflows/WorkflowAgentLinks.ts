@@ -348,7 +348,7 @@ export const make = Effect.gen(function* () {
     const request = callPeer(environment, tool, OrchestratorMcpThreadInterruptResult, {
       threadId,
       ...(runId === undefined ? {} : { runId }),
-      reason: options?.reason ?? "Stopped by a workflow without a reason",
+      reason: (options?.reason ?? "Stopped by a workflow without a reason").slice(0, 2000),
     });
     return (options?.once ? request : request.pipe(Effect.retry(retried))).pipe(
       Effect.map((stopped): "stopped" | "ended" =>

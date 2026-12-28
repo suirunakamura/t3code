@@ -3732,20 +3732,24 @@ export const layer: Layer.Layer<
               })),
               Effect.catchCauseIf(
                 (cause) => !Cause.hasInterruptsOnly(cause),
-                (cause) =>
-                  Effect.logWarning(
+                (cause) => {
+                  recordStages(undefined, "run_execution_failed");
+                  return Effect.logWarning(
                     "Run execution failed after starting",
                     { runId: input.runId },
                     cause,
-                  ),
+                  );
+                },
               ),
             );
           }
         }).pipe(
           Effect.scoped,
-          Effect.ensuring(Effect.sync(() =>
-            recordStages(undefined, startupEndedAt === undefined ? "start_not_handed_off" : undefined),
-          )),
+          // Once handed off, the run goes on after this returns; its output, end or the
+          // deadline writes the row.
+          Effect.ensuring(Effect.sync(() => {
+            if (startupEndedAt === undefined) recordStages(undefined, "start_not_handed_off");
+          })),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>

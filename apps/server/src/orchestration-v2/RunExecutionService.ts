@@ -755,7 +755,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
     OrchestrationV2ProviderThread | undefined,
     ProviderAdapter.ProviderAdapterError
   >;
-  readonly onFirstOutput?: ((at: number) => void) | undefined;
+  readonly onFirstOutput?: ((at?: number) => void) | undefined;
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
@@ -2191,6 +2191,7 @@ export const layer: Layer.Layer<
           }
           if (event.type === "turn.terminal") {
             yield* Ref.set(terminalEvent, event);
+            if (!firstOutputSeen) input.onFirstOutput?.();
             const pending = usage.finish();
             if (pending) yield* flushUsage(pending);
           }

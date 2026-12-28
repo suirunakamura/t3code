@@ -20,7 +20,8 @@ export const makeStartStages = (nowMs: () => number) => {
   return {
     startedAt,
     stages,
-    firstOutput: undefined as ((at: number) => void) | undefined,
+    /** Called with the first output time, or with none when the run ends without output. */
+    firstOutput: undefined as ((at?: number) => void) | undefined,
     /** The first time a stage is reached wins; a restarted attempt does not move it. */
     mark: (stage: string) => {
       stages[stage] ??= nowMs() - startedAt;
