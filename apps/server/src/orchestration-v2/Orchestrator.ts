@@ -202,6 +202,7 @@ import {
   decideGuestShareCommand,
   type GuestShareCommand,
 } from "./GuestShareDecider.ts";
+import { makeSteerFollowUp } from "./steerFollowUp.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
@@ -2651,8 +2652,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const emitEvent = emit(input.events, input.command);
       for (const event of queuedRunCancellationEvents(input.projection, input.run, input.now, {
         actor: (input.command.type === "queued-run.cancel" && input.command.stopActor) || "server",
-        reason: (input.command.type === "queued-run.cancel" && input.command.reason)
-          || (input.command.type === "queued-run.cancel" ? "Queued run cancelled" : input.command.type),
+        reason:
+          (input.command.type === "queued-run.cancel" && input.command.reason) ||
+          (input.command.type === "queued-run.cancel"
+            ? "Queued run cancelled"
+            : input.command.type),
       })) {
         yield* emitEvent(event);
       }
@@ -4152,6 +4156,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       messageIds,
     });
     const firstSteers = yield* effectOutbox.firstSteers(threadId, messageIds);
+    const restartCancelled = yield* effectOutbox.listRestartCancelledSteers({
+      threadId,
+      messageIds,
+    });
     const placed = [];
     for (const item of unread) {
       const run = projection.runs.find((candidate) => candidate.id === item.runId);
@@ -4212,6 +4220,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             },
           },
         ]);
+        continue;
+      }
+      // Process loss can leave a pending card even though the provider already read the steer.
+      // Startup recovery uses the outbox claim to decide whether to send it again.
+      if (
+        restartCancelled.some(
+          ({ request }) =>
+            request.type === "provider-turn.steer" &&
+            request.messageId === message.id &&
+            request.providerTurnId === item.providerTurnId,
+        )
+      ) {
         continue;
       }
       // The message's first steer effect recorded which runs were queued before it was sent; a
@@ -19568,9 +19588,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : finalize,
     );
   });
-  // The thread that sent a steer was told "steered" and moved on, so it hears when the run ended
-  // without confirming it read the steer. Ids derive from the message, so a repeated reaction
-  // sends one notice.
+  // A sender was told "steered" before the provider confirmed delivery.
+  // Ids derive from the message so repeated reactions send only one notice.
+  const notifyDroppedSteerSender = Effect.fn("Orchestrator.notifyDroppedSteerSender")(function* (
+    threadId: ThreadId,
+    message: OrchestrationV2ConversationMessage,
+    reason: string,
+  ) {
+    const senderThreadId = message.senderThreadId;
+    if (senderThreadId === undefined || senderThreadId === threadId) return;
+    const sender = yield* projectionStore.getThreadShell(senderThreadId);
+    if (sender === null || sender.archivedAt !== null) return;
+    const key = `${threadId}:${message.id}`;
+    yield* dispatchWithReceipt({
+      type: "message.dispatch",
+      commandId: CommandId.make(`server:dropped-steer:${key}`),
+      threadId: senderThreadId,
+      messageId: MessageId.make(`message:dropped-steer:${key}`),
+      text: `Your steer to thread ${threadId} may not have been delivered: ${reason}, though the agent may already have acted on it. Read that thread with t3_thread_read before you send it again with t3_thread_send: "${message.text}"`,
+      notification: {
+        source: { kind: "system" },
+        outcome: "unknown",
+        summary: "Steer delivery not confirmed",
+      },
+      attachments: [],
+      dispatchMode: { type: "queue_after_active" },
+      createdBy: "agent",
+      creationSource: "server",
+    });
+  });
+
   const notifyDroppedSteerSenders = Effect.fn("Orchestrator.notifyDroppedSteerSenders")(function* (
     threadId: ThreadId,
     runId: RunId,
@@ -19591,29 +19638,83 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       messageIds: dropped,
     });
     for (const message of messages) {
-      const senderThreadId = message.senderThreadId;
-      if (senderThreadId === undefined || senderThreadId === threadId) continue;
-      const sender = yield* projectionStore.getThreadShell(senderThreadId);
-      if (sender === null || sender.archivedAt !== null) continue;
-      const key = `${threadId}:${message.id}`;
-      yield* dispatchWithReceipt({
-        type: "message.dispatch",
-        commandId: CommandId.make(`server:dropped-steer:${key}`),
-        threadId: senderThreadId,
-        messageId: MessageId.make(`message:dropped-steer:${key}`),
-        text: `Your steer to thread ${threadId} may not have been delivered: Stop ended its turn before the agent confirmed reading it, though the agent may already have acted on it. Read that thread with t3_thread_read before you send it again with t3_thread_send: "${message.text}"`,
-        notification: {
-          source: { kind: "system" },
-          outcome: "unknown",
-          summary: "Steer delivery not confirmed",
-        },
-        attachments: [],
-        dispatchMode: { type: "queue_after_active" },
-        createdBy: "agent",
-        creationSource: "server",
-      });
+      if (message.runId !== runId) continue;
+      yield* notifyDroppedSteerSender(
+        threadId,
+        message,
+        "Stop ended its turn before the agent confirmed reading it",
+      );
     }
   });
+
+  const recoverRestartCancelledSteer = Effect.fn("Orchestrator.recoverRestartCancelledSteer")(
+    function* (effect: EffectOutbox.OrchestrationEffectV2) {
+      const { threadId, request } = effect;
+      if (request.type !== "provider-turn.steer") return;
+      const uncertain = yield* threadDispatch.withLock(
+        threadId,
+        Effect.gen(function* () {
+          const { thread, messages, providerTurns } = yield* projectionStore.getThreadRecords(
+            threadId,
+            ["messages", "providerTurns"],
+            {
+              messageIds: [request.messageId],
+              providerTurnIds: [request.providerTurnId],
+            },
+          );
+          if (thread.deletedAt !== null) return;
+          const [message] = messages;
+          const turn = providerTurns.find(
+            (item) =>
+              item.id === request.providerTurnId &&
+              item.providerThreadId === request.providerThreadId,
+          );
+          if (message === undefined || turn?.runAttemptId == null) return;
+          const { attempts } = yield* projectionStore.getThreadRecords(threadId, ["attempts"], {
+            attemptIds: [turn.runAttemptId],
+          });
+          const [attempt] = attempts;
+          if (attempt === undefined || message.runId !== attempt.runId) return;
+          const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
+            runIds: [attempt.runId],
+          });
+          const [run] = runs;
+          if (run === undefined) return;
+          if (effect.attemptCount === 0) {
+            yield* dispatchWithReceiptEffect(makeSteerFollowUp({ effect, request, message, run }));
+            return;
+          }
+          const item = yield* projectionStore.getTurnItem({
+            threadId,
+            itemId: idAllocator.derive.userTurnItem({ messageId: message.id }),
+          });
+          if (item !== null && item.runId === run.id && isUnreadSteer(item)) {
+            const now = yield* DateTime.now;
+            yield* writeSystemEvents([
+              {
+                type: "turn-item.updated",
+                threadId,
+                runId: run.id,
+                ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+              },
+            ]);
+          }
+          return message;
+        }),
+      );
+      // The sender's dispatch takes a different thread lock.
+      if (uncertain !== undefined) {
+        yield* notifyDroppedSteerSender(
+          threadId,
+          uncertain,
+          "the server restarted before the agent's receipt could be confirmed",
+        );
+      }
+    },
+  );
   // Only these reactions tell a parent about its child before a restart; a dropped one leaves its task running.
   const updateDelegatedParentTask = Effect.fn("Orchestrator.updateDelegatedParentTask")(function* (
     childThreadId: ThreadId,
@@ -19946,6 +20047,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
       Effect.catchCause((cause) =>
         Effect.logWarning("Failed to inspect unread steers during recovery", { cause }),
+      ),
+    );
+    yield* effectOutbox.listRestartCancelledSteers().pipe(
+      Effect.flatMap((effects) =>
+        Effect.forEach(
+          effects,
+          (effect) =>
+            recoverRestartCancelledSteer(effect).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to recover a steer after restart", {
+                  threadId: effect.threadId,
+                  effectId: effect.id,
+                  cause,
+                }),
+              ),
+            ),
+          { discard: true },
+        ),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to inspect steers cancelled by restart", { cause }),
       ),
     );
     yield* projectionStore.getRecoveryThreadIds("subagent-results").pipe(

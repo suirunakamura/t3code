@@ -182,6 +182,14 @@ export const PROCESS_BOUND_EFFECT_TYPES = [
   "runtime-request.respond",
 ] as const satisfies ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
 
+export const PROVIDER_RUNTIME_CANCELLATION = {
+  startup: "Cancelled because the server restarted before the provider work completed.",
+  shutdown: "Cancelled because the server shut down before the provider work completed.",
+} as const;
+
+const PROCESS_LOSS_CANCELLATION =
+  "Cancelled because the server process ended before the effect completed.";
+
 export const EFFECT_LANES = ["control", "turns", "titles", "housekeeping"] as const;
 export type EffectLane = (typeof EFFECT_LANES)[number];
 
@@ -363,6 +371,10 @@ export interface EffectOutboxV2Shape {
     threadId: ThreadId,
     messageId?: MessageId,
   ) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
+  readonly listRestartCancelledSteers: (filter?: {
+    readonly threadId: ThreadId;
+    readonly messageIds: ReadonlyArray<MessageId>;
+  }) => Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
   readonly listByCommandId: (
     commandId: CommandId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
@@ -1079,6 +1091,37 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             ),
           ),
       ),
+      listRestartCancelledSteers: Effect.fn("EffectOutbox.listRestartCancelledSteers")(
+        (filter) =>
+          sql<EffectRow>`
+            SELECT * FROM orchestration_v2_effect_outbox
+            WHERE status = 'cancelled' AND effect_type = 'provider-turn.steer'
+              AND last_error IN ${sql.in([
+                PROVIDER_RUNTIME_CANCELLATION.startup,
+                PROVIDER_RUNTIME_CANCELLATION.shutdown,
+                PROCESS_LOSS_CANCELLATION,
+              ])}
+              ${
+                filter === undefined
+                  ? sql``
+                  : sql`
+                AND thread_id = ${filter.threadId}
+                AND json_extract(payload_json, '$.messageId') IN ${sql.in(filter.messageIds)}
+              `
+              }
+            ORDER BY created_at ASC, rowid ASC
+          `,
+        (effect) =>
+          effect.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.flatMap((rows) => decodeRows("list-restart-cancelled-steers", rows)),
+            Effect.mapError((cause) =>
+              isEffectOutboxError(cause)
+                ? cause
+                : new EffectOutboxError({ operation: "list-restart-cancelled-steers", cause }),
+            ),
+          ),
+      ),
       notifyAvailable,
       awaitAvailable: (lane) => Queue.take(available[lane]),
       listByCommandId: (commandId) =>
@@ -1181,6 +1224,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       }),
       reconcileAfterProcessLoss: Effect.gen(function* () {
         const now = DateTime.formatIso(yield* DateTime.now);
+        // A buffered steer can succeed before the provider acknowledges reading it.
+        // If recovery ended its run, the pending card still describes an uncertain delivery.
         const cancelledRows = yield* sql<{ readonly effect_id: string }>`
           UPDATE orchestration_v2_effect_outbox
           SET
@@ -1188,9 +1233,26 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             lease_owner = NULL,
             completed_at = ${now},
             updated_at = ${now},
-            last_error = 'Cancelled because the server process ended before the effect completed.'
-          WHERE status IN ('pending', 'running')
+            last_error = ${PROCESS_LOSS_CANCELLATION}
+          WHERE (
+            status IN ('pending', 'running')
             AND effect_type IN ${sql.in(PROCESS_BOUND_EFFECT_TYPES)}
+          ) OR rowid IN (
+            SELECT steer.rowid
+            FROM orchestration_v2_projection_turn_items AS item
+            JOIN orchestration_v2_effect_outbox AS steer
+              ON steer.thread_id = item.thread_id AND steer.status = 'succeeded'
+              AND steer.effect_type = 'provider-turn.steer'
+              AND json_extract(steer.payload_json, '$.providerTurnId') = item.provider_turn_id
+              AND json_extract(steer.payload_json, '$.messageId') = json_extract(item.payload_json, '$.messageId')
+            WHERE item.type = 'user_message' AND item.status = 'pending'
+              AND EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_turn_items AS recovery
+                WHERE recovery.run_id = item.run_id AND recovery.type = 'system_notice'
+                  AND json_extract(recovery.payload_json, '$.message')
+                    IN ${sql.in(Object.values(PROVIDER_RUNTIME_CANCELLATION))}
+              )
+          )
           RETURNING effect_id
         `;
         const requeuedRows = yield* sql<{ readonly effect_id: string }>`
