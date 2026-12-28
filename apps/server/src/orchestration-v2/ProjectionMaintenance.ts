@@ -18,6 +18,7 @@ import {
 } from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { removeOrphanBlobs } from "./toolOutputSpill.ts";
+import { outputCompressionPath } from "./turnItemOutputCompression.ts";
 
 export class ProjectionMaintenanceError extends Schema.TaggedError<ProjectionMaintenanceError>()(
   "ProjectionMaintenanceError",
@@ -1034,9 +1035,12 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         ? sql`(
               updated_at < ${cutoffIso}
               OR (json_type(payload_json, '$.outputRef') IS NULL
-                AND length(CAST(json_extract(payload_json, CASE
-                  WHEN type IN ('command_execution', 'dynamic_tool') THEN '$.output' ELSE '$.results'
-                END) AS BLOB)) > ${large.thresholdBytes})
+                AND CASE WHEN json_extract(payload_json, ${outputCompressionPath}) IS 1
+                  THEN json_extract(payload_json, '$.output.retentionBytes')
+                  ELSE length(CAST(json_extract(payload_json, CASE
+                    WHEN type IN ('command_execution', 'dynamic_tool') THEN '$.output' ELSE '$.results'
+                  END) AS BLOB))
+                END > ${large.thresholdBytes})
             )`
         : sql`1 = 1`;
       const bounds = yield* sql<{ readonly row_id: number }>`
@@ -1090,7 +1094,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         if (outputRowids.length > 0) {
           const updated = yield* sql`
             UPDATE orchestration_v2_projection_turn_items
-            SET payload_json = json_remove(payload_json, '$.output', '$.outputRef')
+            SET payload_json = json_remove(payload_json, '$.output', '$.outputRef', ${outputCompressionPath})
             WHERE ${sql.in("rowid", outputRowids)}
               AND type IN ('command_execution', 'dynamic_tool')
               AND ${stillExpired}

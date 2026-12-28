@@ -1077,6 +1077,7 @@ const layerBase: Layer.Layer<
       readStoredPayload: Effect.Effect<ReadonlyArray<{ readonly payload_json: string }>, E>,
       expectedJson: string,
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
+      decodeStored?: typeof ProjectionStore.decodeStoredTurnItemPayload,
     ) =>
       prepareToolOutput(events).pipe(
         Effect.flatMap((withPrepared) =>
@@ -1084,7 +1085,10 @@ const layerBase: Layer.Layer<
             projectedThreadIds(events),
             Effect.gen(function* () {
               const rows = yield* readStoredPayload;
-              if (rows[0]?.payload_json !== expectedJson) {
+              const raw = rows[0]?.payload_json;
+              const current =
+                raw === undefined || decodeStored === undefined ? raw : yield* decodeStored(raw);
+              if (current !== expectedJson) {
                 return {
                   committed: false as const,
                   storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
@@ -1142,6 +1146,7 @@ const layerBase: Layer.Layer<
         `,
         expectedJson,
         input.events,
+        ProjectionStore.decodeStoredTurnItemPayload,
       );
     });
 

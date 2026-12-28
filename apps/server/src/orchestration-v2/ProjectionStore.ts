@@ -16,6 +16,7 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
 import { makeThreadFind } from "./ThreadFind.ts";
 import { makeToolOutputSpill } from "./toolOutputSpill.ts";
+import { decompressTurnItemPayload, outputCompressionPath } from "./turnItemOutputCompression.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import type {
@@ -1901,12 +1902,22 @@ const decodeMessagePayload = Schema.decodeUnknownEffect(
 const decodePlanJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2PlanArtifactSchema),
 );
-const decodeTurnItemPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
-);
-const decodeTurnItemPayloadSync = Schema.decodeUnknownSync(
-  Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
-);
+const turnItemPayloadJson = Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema);
+const decodePlainTurnItemPayload = Schema.decodeUnknownEffect(turnItemPayloadJson);
+const decodePlainTurnItemPayloadSync = Schema.decodeUnknownSync(turnItemPayloadJson);
+class TurnItemOutputDecompressionError extends Schema.TaggedError<TurnItemOutputDecompressionError>()(
+  "TurnItemOutputDecompressionError",
+  { cause: Schema.Defect() },
+) {}
+export const decodeStoredTurnItemPayload = (json: string) =>
+  Effect.try({
+    try: () => decompressTurnItemPayload(json),
+    catch: (cause) => new TurnItemOutputDecompressionError({ cause }),
+  });
+const decodeTurnItemPayload = (json: string) =>
+  decodeStoredTurnItemPayload(json).pipe(Effect.flatMap(decodePlainTurnItemPayload));
+const decodeTurnItemPayloadSync = (json: string) =>
+  decodePlainTurnItemPayloadSync(decompressTurnItemPayload(json));
 const decodeCheckpointScopePayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2CheckpointScopeJsonSchema),
 );
@@ -9002,15 +9013,23 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
           CASE WHEN json_valid(payload_json)
             THEN json_extract(payload_json, '$.outputRef.byteLength') END AS byteLength,
           COUNT(*) AS items,
-          COALESCE(SUM(CASE WHEN json_valid(payload_json) THEN (
-            SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
-            FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
-            WHERE leaf.type = 'text'
-          ) ELSE 0 END), 0) AS bytes
+          COALESCE(SUM(CASE WHEN json_valid(payload_json) THEN
+            CASE WHEN json_extract(payload_json, ${outputCompressionPath}) IS 1
+              THEN json_extract(payload_json, '$.output.textBytes')
+              ELSE (
+                SELECT COALESCE(SUM(octet_length(leaf.value)), 0)
+                FROM json_tree(tool_rows.payload_json, '$.output') AS leaf
+                WHERE leaf.type = 'text'
+              )
+            END
+          ELSE 0 END), 0) AS bytes
         FROM tool_rows
         WHERE (
           SELECT COALESCE(SUM(octet_length(payload_json) + CASE WHEN json_valid(payload_json)
-            THEN COALESCE(json_extract(payload_json, '$.outputRef.byteLength'), 0) ELSE 0 END), 0)
+            THEN COALESCE(json_extract(payload_json, '$.outputRef.byteLength'), 0)
+              + CASE WHEN json_extract(payload_json, ${outputCompressionPath}) IS 1
+                  THEN json_extract(payload_json, '$.output.jsonBytes') ELSE 0 END
+            ELSE 0 END), 0)
           FROM tool_rows
         ) > ${limit}
         GROUP BY 1, 2
@@ -10785,10 +10804,12 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
               return yield* Effect.try({
                 try: () =>
                   rows.map((row) => {
-                    const payload = byIdentity.get(`${row.sourceThreadId}:${row.sourceItemId}`);
-                    if (row.synthetic === undefined && payload === undefined)
-                      throw new ProjectionStoreReadError({ threadId });
-                    const item = row.synthetic ?? decodeTurnItemPayloadSync(payload);
+                    let item = row.synthetic;
+                    if (item === undefined) {
+                      const payload = byIdentity.get(`${row.sourceThreadId}:${row.sourceItemId}`);
+                      if (payload === undefined) throw new ProjectionStoreReadError({ threadId });
+                      item = decodeTurnItemPayloadSync(payload);
+                    }
                     return {
                       position: row.canonicalPosition,
                       visibility: row.visibility,
