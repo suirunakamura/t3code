@@ -36,6 +36,7 @@ import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationServic
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
+import { makeSteerFollowUp } from "./steerFollowUp.ts";
 
 export class OrchestrationEffectExecutionError extends Schema.TaggedError<OrchestrationEffectExecutionError>()(
   "OrchestrationEffectExecutionError",
@@ -473,45 +474,17 @@ export const layerExecutor: Layer.Layer<
                     // A turn can complete while Stop is in flight. Keep the source run so the
                     // orchestrator checks its Stop marker instead of treating this as a new send.
                     yield* threads
-                      .dispatch({
-                        type: "message.dispatch",
-                        commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
-                        threadId: effect.threadId,
-                        messageId: message.id,
-                        steerFollowUpOfRunId: run.id,
-                        ...(effect.request.steerFollowUpAfterRunOrdinal !== undefined
-                          ? {
-                              steerFollowUpAfterRunOrdinal:
-                                effect.request.steerFollowUpAfterRunOrdinal,
-                            }
-                          : {}),
-                        text: message.text,
-                        ...(message.context ? { context: message.context } : {}),
-                        attachments: message.attachments,
-                        ...(error.steerDeclined && effect.request.modelSelection !== undefined
-                          ? { modelSelection: effect.request.modelSelection }
-                          : message.delegatedCompletion === undefined
-                            ? {}
-                            : { modelSelection: run.modelSelection }),
-                        dispatchMode: { type: "queue_after_active" },
-                        createdBy: message.createdBy,
-                        creationSource: message.creationSource,
-                        ...(message.delegatedCompletion === undefined
-                          ? {}
-                          : { delegatedCompletion: message.delegatedCompletion }),
-                        ...(message.notification === undefined
-                          ? {}
-                          : { notification: message.notification }),
-                        ...(message.scheduledTaskId === undefined
-                          ? {}
-                          : { scheduledTaskId: message.scheduledTaskId }),
-                        ...(message.senderThreadId === undefined
-                          ? {}
-                          : { senderThreadId: message.senderThreadId }),
-                        ...(message.linkedSender === undefined
-                          ? {}
-                          : { linkedSender: message.linkedSender }),
-                      })
+                      .dispatch(
+                        makeSteerFollowUp({
+                          effect,
+                          request: effect.request,
+                          message,
+                          run,
+                          ...(error.steerDeclined && effect.request.modelSelection !== undefined
+                            ? { modelSelection: effect.request.modelSelection }
+                            : {}),
+                        }),
+                      )
                       .pipe(
                         // A disabled instance cannot retry this completed turn; its result stands.
                         Effect.catchTags({
