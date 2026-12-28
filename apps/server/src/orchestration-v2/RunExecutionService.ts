@@ -1347,6 +1347,8 @@ export const layer: Layer.Layer<
           ),
         );
         if (responseStreamingMode === null) {
+          // No event consumer will start, so close the slow-start record here.
+          input.onFirstOutput?.();
           return;
         }
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
