@@ -6926,10 +6926,16 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                     INDEXED BY orchestration_v2_projection_turn_items_active_run_idx
                   WHERE status IN ('pending', 'running', 'waiting')
                 )
-                  AND item.type = 'user_message' AND item.status = 'pending'
-                  AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled')
-                  AND CASE WHEN json_valid(item.payload_json)
-                    THEN json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
+                  AND item.type IN ('user_message', 'notification') AND item.status = 'pending'
+                  AND run.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+                  AND CASE WHEN json_valid(item.payload_json) THEN
+                    CASE item.type
+                      WHEN 'user_message'
+                        THEN json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
+                      WHEN 'notification'
+                        THEN item.provider_turn_id IS NOT NULL
+                          AND json_extract(item.payload_json, '$.source.kind') = 'delegated_task'
+                    END
                     ELSE 0 END
               `;
             case "delegated-completions":

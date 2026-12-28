@@ -790,6 +790,13 @@ export const make = Effect.gen(function* () {
               (candidate.inputIntent === "steer" ||
                 candidate.inputIntent === "promoted_queued_to_steer")
             ) &&
+            // Keep unread delegated wakes discoverable after the runtime has been reconciled.
+            !(
+              candidate.type === "notification" &&
+              candidate.source.kind === "delegated_task" &&
+              candidate.providerTurnId != null &&
+              candidate.status === "pending"
+            ) &&
             (candidate.status === "pending" ||
               candidate.status === "running" ||
               candidate.status === "waiting"),
