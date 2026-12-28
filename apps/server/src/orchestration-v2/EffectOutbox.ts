@@ -532,6 +532,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     }).pipe(Effect.cachedWithTTL(Duration.seconds(30)));
     // Why each held start has been waiting, kept until it is claimed. Lost on restart.
     const waitReasons = new Map<string, Set<string>>();
+    // When each held start was last observed waiting. Same lifetime as waitReasons.
+    const waitObservedAt = new Map<string, number>();
+    const waitTrackingSince = DateTime.toEpochMillis(yield* DateTime.now);
     const hostHolds = Effect.fnUntraced(function* (now: DateTime.Utc, lane?: EffectLane) {
       const holds: HostAdmissionHold[] = [];
       if (lane === "titles") return holds;
@@ -1327,16 +1330,33 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               if (effect.request.type === "provider-turn.start") {
                 const { runId } = effect.request;
                 const reasons = waitReasons.get(runId);
+                const observedAt = waitObservedAt.get(runId);
                 waitReasons.delete(runId);
+                waitObservedAt.delete(runId);
                 const waitedMs = DateTime.toEpochMillis(now) - Date.parse(effect.createdAt);
                 if (reasons !== undefined || waitedMs >= RECORDED_WAIT_MS) {
                   // Not awaited: the claim is committed and must reach execution.
+                  const nowMs = DateTime.toEpochMillis(now);
+                  const createdMs = Date.parse(effect.createdAt);
+                  const availableDelayMs = Math.max(0, Date.parse(effect.availableAt) - createdMs);
+                  // No worker observed this start waiting, so say what the row itself shows.
+                  const unobservedReason =
+                    effect.attemptCount > 1
+                      ? "retry_backoff"
+                      : availableDelayMs > 0
+                        ? "deferred_available_at"
+                        : createdMs < waitTrackingSince
+                          ? "server_restart"
+                          : "not_observed";
                   void startPriority.recordWait({
                     at: nowIso,
                     runId,
                     threadId: effect.threadId,
                     waitedMs,
-                    reasons: reasons === undefined ? ["unobserved"] : [...reasons],
+                    reasons: reasons === undefined ? [unobservedReason] : [...reasons],
+                    attemptCount: effect.attemptCount,
+                    availableDelayMs,
+                    sinceObservedMs: observedAt === undefined ? null : nowMs - observedAt,
                     priorityTargets: priority.targets,
                   });
                 }
@@ -1406,11 +1426,13 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 if (row.delegated) reasons.add("delegated_cap");
                 if (reasons.size === 0) reasons.add("thread_or_worker_busy");
                 waitReasons.set(row.run_id, reasons);
+                waitObservedAt.set(row.run_id, DateTime.toEpochMillis(now));
               }
               // Cancelled starts are never claimed, so drop the oldest entries past a bound.
               for (const runId of waitReasons.keys()) {
                 if (waitReasons.size <= MAX_TRACKED_WAITS) break;
                 waitReasons.delete(runId);
+                waitObservedAt.delete(runId);
               }
             }).pipe(
               Effect.catch((cause) =>
