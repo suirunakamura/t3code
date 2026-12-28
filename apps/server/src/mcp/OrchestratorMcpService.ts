@@ -4307,8 +4307,13 @@ const make = Effect.gen(function* () {
       yield* assertTargetWithinLimits(limits, target.thread, scope.client);
       yield* assertSendableThread(target.thread, parent?.thread.id);
 
+      const fromAgentThread =
+        scope.thread !== undefined || scope.client?.senderThread !== undefined;
       const mode =
-        input.mode === "queue" && !input.freshContext && input.outputSchema === undefined
+        fromAgentThread &&
+        input.mode === "queue" &&
+        !input.freshContext &&
+        input.outputSchema === undefined
           ? "auto"
           : (input.mode ?? "auto");
       const key = yield* requestKey(input.clientRequestId);

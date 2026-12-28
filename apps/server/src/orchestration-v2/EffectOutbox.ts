@@ -1234,18 +1234,21 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             completed_at = ${now},
             updated_at = ${now},
             last_error = ${PROCESS_LOSS_CANCELLATION}
-          WHERE (
-            status IN ('pending', 'running')
-            AND effect_type IN ${sql.in(PROCESS_BOUND_EFFECT_TYPES)}
-          ) OR rowid IN (
+          WHERE rowid IN (
+            SELECT rowid FROM orchestration_v2_effect_outbox
+            WHERE status IN ('pending', 'running')
+              AND effect_type IN ${sql.in(PROCESS_BOUND_EFFECT_TYPES)}
+            UNION ALL
             SELECT steer.rowid
             FROM orchestration_v2_projection_turn_items AS item
-            JOIN orchestration_v2_effect_outbox AS steer
+              INDEXED BY orchestration_v2_projection_turn_items_active_run_idx
+            CROSS JOIN orchestration_v2_effect_outbox AS steer
               ON steer.thread_id = item.thread_id AND steer.status = 'succeeded'
               AND steer.effect_type = 'provider-turn.steer'
               AND json_extract(steer.payload_json, '$.providerTurnId') = item.provider_turn_id
               AND json_extract(steer.payload_json, '$.messageId') = json_extract(item.payload_json, '$.messageId')
-            WHERE item.type = 'user_message' AND item.status = 'pending'
+            WHERE item.status IN ('pending', 'running', 'waiting')
+              AND item.type = 'user_message' AND item.status = 'pending'
               AND EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_turn_items AS recovery
                 WHERE recovery.run_id = item.run_id AND recovery.type = 'system_notice'
