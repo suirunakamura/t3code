@@ -1766,6 +1766,18 @@ export const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThr
             {statusNode ?? activityTime}
           </span>
         );
+      case "principalGoal":
+        return thread.principalGoal ? (
+          <span
+            title={thread.principalGoal}
+            className={cn(
+              "truncate text-secondary-label text-xs",
+              sidebarRowItemFlexClassName(token, titleStretches),
+            )}
+          >
+            #1 {thread.principalGoal}
+          </span>
+        ) : null;
       case "title":
         return (
           <>
