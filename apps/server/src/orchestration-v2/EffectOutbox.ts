@@ -1344,16 +1344,16 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                   const createdMs = Date.parse(effect.createdAt);
                   const availableDelayMs = Math.max(0, Date.parse(effect.availableAt) - createdMs);
                   // No worker observed this start waiting, so say what is known about the row.
-                  // Restart comes first: a resent start is a new row, and a start requeued
-                  // after process loss already has a second attempt.
+                  // A retry by this process comes first. Otherwise a resent start is a new
+                  // row and a start requeued after process loss predates tracking.
                   const unobservedReason =
-                    createdMs < waitTrackingSince ||
-                    effect.commandId.startsWith("command:restart-resend:")
-                      ? "server_restart"
-                      : retryDelayMs !== undefined
-                        ? retryDelayMs > 0
-                          ? "retry_backoff"
-                          : "retry_immediate"
+                    retryDelayMs !== undefined
+                      ? retryDelayMs > 0
+                        ? "retry_backoff"
+                        : "retry_immediate"
+                      : createdMs < waitTrackingSince ||
+                          effect.commandId.startsWith("command:restart-resend:")
+                        ? "server_restart"
                         : availableDelayMs > 0
                           ? "deferred_available_at"
                           : "not_observed";
@@ -1606,7 +1606,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const availableAt = DateTime.formatIso(
             DateTime.add(now, { milliseconds: Math.max(0, delayMs) }),
           );
-          const rows = yield* sql<{ readonly effect_id: string }>`
+          const rows = yield* sql<{ readonly effect_type: string }>`
             UPDATE orchestration_v2_effect_outbox
             SET
               status = 'pending',
@@ -1617,15 +1617,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE effect_id = ${effectId}
               AND status = 'running'
               AND lease_owner = ${workerId}
-            RETURNING effect_id
+            RETURNING effect_type
           `;
           if (rows.length === 1) {
             cancellationSignals.delete(effectId);
-            retryDelays.set(effectId, Math.max(0, delayMs));
-            // Cancelled effects are never claimed, so drop the oldest entries past a bound.
-            for (const staleId of retryDelays.keys()) {
-              if (retryDelays.size <= MAX_TRACKED_WAITS) break;
-              retryDelays.delete(staleId);
+            // Only turn starts record a wait, so other effects must not take up the bound.
+            if (rows[0]?.effect_type === "provider-turn.start") {
+              retryDelays.set(effectId, Math.max(0, delayMs));
+              // Cancelled effects are never claimed, so drop the oldest entries past a bound.
+              for (const staleId of retryDelays.keys()) {
+                if (retryDelays.size <= MAX_TRACKED_WAITS) break;
+                retryDelays.delete(staleId);
+              }
             }
             yield* notifyAvailable();
           }
