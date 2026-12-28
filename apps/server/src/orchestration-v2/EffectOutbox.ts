@@ -1300,6 +1300,14 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const nowIso = DateTime.formatIso(now);
           const host = yield* hostHolds(now, lane);
           const heldByAdmission = admissionHold(now, host, lane);
+          // Workers that are busy with other work may not look again before the hold clears.
+          if (
+            releaseIntervalMs > 0 &&
+            host.length > 0 &&
+            (lane === undefined || lane === "turns")
+          ) {
+            pacedUntil = DateTime.toEpochMillis(now) + retryMs + PACED_DRAIN_MS;
+          }
           const eligible = (pacing: boolean) => sql`
             FROM orchestration_v2_effect_outbox AS candidate
             WHERE ${claimableCandidatePredicate(host, nowIso, excludeRestartContinuations, lane, delegateFilter)}
@@ -1403,7 +1411,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 FROM orchestration_v2_effect_outbox AS candidate
                 WHERE candidate.effect_id = ${row.effect_id}
               `;
-              if (paced[0]?.paced === 1) nextReleaseAt = claimNowMs + releaseIntervalMs;
+              if (paced[0]?.paced === 1) {
+                nextReleaseAt = claimNowMs + releaseIntervalMs;
+                // A backlog longer than the drain window stays spaced until it stops being claimed.
+                pacedUntil = Math.max(pacedUntil, claimNowMs + PACED_DRAIN_MS);
+              }
             }
             const decoded = yield* Effect.result(rowToEffect(row));
             const bypassed = Result.isSuccess(decoded)
