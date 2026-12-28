@@ -49,7 +49,10 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import { ThreadViewers } from "./ThreadViewers.ts";
 import { makeTurnUsageCheckpoints } from "./turnUsageCheckpoints.ts";
-import { shouldPrepareBackgroundCompaction } from "./BackgroundCompaction.ts";
+import {
+  canPrepareBackgroundCompaction,
+  shouldPrepareBackgroundCompaction,
+} from "./BackgroundCompaction.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -2209,6 +2212,7 @@ export const layer: Layer.Layer<
             let crossesCompactionTrigger = false;
             if (
               input.session.prepareCompaction !== undefined &&
+              canPrepareBackgroundCompaction(input.appThread) &&
               event.providerTurn.status === "running" &&
               tokenUsage !== undefined &&
               (yield* backgroundCompactionEnabled)

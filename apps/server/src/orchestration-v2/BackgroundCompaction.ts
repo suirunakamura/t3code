@@ -1,5 +1,6 @@
 import type {
   ModelSelection,
+  OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurnTokenUsage,
@@ -16,6 +17,17 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 // Codex starts its own background compaction at 65% of its compaction point
 // (model_async_compact_threshold_percent), so other harnesses start there too.
 const BACKGROUND_COMPACTION_START_RATIO = 0.65;
+
+export function canPrepareBackgroundCompaction(
+  thread: Pick<OrchestrationV2AppThread, "lineage" | "delegatedFrom" | "workflowRun">,
+): boolean {
+  return (
+    thread.lineage.relationshipToParent !== "subagent" &&
+    thread.delegatedFrom == null &&
+    thread.lineage.workflowStep !== true &&
+    thread.workflowRun == null
+  );
+}
 
 /** What a background compaction was made from, kept to tell whether the session moved on since. */
 export interface BackgroundCompactionSource {
