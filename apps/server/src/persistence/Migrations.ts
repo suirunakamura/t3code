@@ -478,6 +478,7 @@ const migrationEntries = [
     "ExcludeHedgeDelayFromWaitRecords",
     () => import("./Migrations/165_ExcludeHedgeDelayFromWaitRecords.ts"),
   ],
+  [166, "WorkflowActivityCheckpoint", () => import("./Migrations/166_WorkflowActivityCheckpoint.ts")],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

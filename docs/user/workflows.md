@@ -25,7 +25,11 @@ export default workflow(
   { version: 1, payload: Schema.Struct({ name: Schema.String }) },
   Effect.fn(function* (payload) {
     yield* title(`Release ${payload.name}`);
-    const notes = yield* step("notes", { returns: Schema.String }, Effect.succeed("3 fixes"));
+    const notes = yield* step(
+      "notes",
+      { returns: Schema.String, replay: "safe" },
+      Effect.succeed("3 fixes"),
+    );
     const answer = yield* ask("ship", {
       title: `Ship ${payload.name}? ${notes}`,
       choices: ["Ship", "Hold"],
@@ -39,6 +43,18 @@ export default workflow(
 - `T3`, `Effect`, `Schema`, and `Option` are globals—no imports needed.
 - Filenames may use letters, digits, `-`, `_`, and `.`. Dot-files and subfolders are ignored (put shared helpers in a subfolder; edits to them reload the workflows that import them).
 - **Versioning**: Keep older workflow versions defined while they have unfinished runs; bump `version` to deploy new steps alongside active runs.
+
+### Recovering an interrupted step
+
+A step reuses its saved activity result when it is available. Use `replay: "safe"` for read-only
+or idempotent steps that can run again after losing that result. For a step that writes to an
+external system, pass a readback Effect as `replay`. Return `Option.some(result)` after confirming
+that the requested change was applied, `"retry"` after confirming that running the body is safe,
+or `Option.none()` when the outcome is uncertain. For `step.try`, the readback returns the successful
+value inside `Option.some` and the workflow wraps it as `done`.
+
+An interrupted step with an uncertain outcome holds the run. **Resume** checks the outcome again.
+Add replay options to existing definitions without changing the step names or result schemas.
 
 ## Wait for delegated work
 

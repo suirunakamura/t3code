@@ -225,6 +225,8 @@ export const recordAttemptFailure = (
       : text(Cause.squash(cause)),
   );
 
+class UnconfirmedStep extends Error {}
+
 /**
  * One journaled action of the step `name`: it happens once, and a replay returns what it stored.
  * A failure marks the step failed and pauses the run here; resuming the run executes it again.
@@ -257,17 +259,22 @@ export const journaled = <A, I, E>(
       // The engine reads its own 64-bit ids as BigInt. What a step calls must not inherit that.
       Effect.provideService(SqlClient.SafeIntegers, false),
       // Also a step that dies: left as a defect the engine would park the run without a word.
-      Effect.catchCause((cause) =>
-        Cause.hasInterruptsOnly(cause)
-          ? Effect.failCause(cause as Cause.Cause<never>)
-          : Effect.fail(new StepFailed({ step: name, reason: text(Cause.squash(cause)) })),
-      ),
-      Effect.tapError((error) =>
-        Effect.andThen(
-          run.store.stepEnded(run.runId, name, "failed", error.reason),
-          Effect.andThen(run.store.runPaused(run.runId, error.message, held), run.placesFreed),
-        ),
-      ),
+      Effect.catchCause((cause) => {
+        if (Cause.hasInterruptsOnly(cause)) return Effect.failCause(cause as Cause.Cause<never>);
+        const failure = Cause.squash(cause);
+        const error = new StepFailed({ step: name, reason: text(failure) });
+        // Keep the uncertain attempt eligible for readback even after someone resumes the run.
+        const unconfirmed = failure instanceof UnconfirmedStep;
+        const ended = unconfirmed
+          ? Effect.void
+          : run.store.stepEnded(run.runId, name, "failed", error.reason);
+        const paused = run.store.runPaused(run.runId, error.message, held || unconfirmed);
+        // A crash between the writes must leave this run paused before the step is retryable.
+        return Effect.andThen(paused, ended).pipe(
+          Effect.andThen(run.placesFreed),
+          Effect.andThen(Effect.fail(error)),
+        );
+      }),
       (attempt) => Effect.andThen(unlessPaused, attempt),
     ),
   });
@@ -288,9 +295,27 @@ export interface StepRetry {
 // Once, unless asked: a step that posts or merges must not do it again after a lost reply.
 const DEFAULT_RETRY: StepRetry = { times: 0 };
 
-const checkStepOptions = (what: string, options: { readonly retry?: StepRetry | undefined }) => {
-  checkOptions(what, options, ["returns", "retry"]);
+export interface StepOptions<A, I> {
+  readonly returns: Schema.Codec<A, I>;
+  readonly retry?: StepRetry | undefined;
+  /**
+   * Recovery when an earlier attempt has no durable result. Use "safe" for reads and
+   * idempotent actions. A readback can return the completed result, "retry" when it
+   * establishes that running the body is safe, or None when the outcome is uncertain.
+   */
+  readonly replay?: "safe" | Effect.Effect<Option.Option<A> | "retry", unknown, InStep> | undefined;
+}
+
+const checkStepOptions = <A, I>(what: string, options: StepOptions<A, I>) => {
+  checkOptions(what, options, ["returns", "retry", "replay"]);
   checkOptions(`${what}'s retry`, options?.retry, ["times", "schedule"]);
+  if (
+    options?.replay !== undefined &&
+    options.replay !== "safe" &&
+    !Effect.isEffect(options.replay)
+  ) {
+    throw new Error(`${what}'s replay must be "safe" or a readback Effect.`);
+  }
 };
 
 /** How `step.try` ended: its value, or why it failed once its retries were used up. */
@@ -314,7 +339,7 @@ const attemptOf = <A, I>(returns: Schema.Codec<A, I>) =>
 export const step = Object.assign(
   <A, I, E>(
     name: string,
-    options: { readonly returns: Schema.Codec<A, I>; readonly retry?: StepRetry },
+    options: StepOptions<A, I>,
     code: Effect.Effect<A, E, InStep>,
   ): Effect.Effect<A, never, InRun> => {
     checkStepOptions(`step("${name}")`, options);
@@ -324,15 +349,30 @@ export const step = Object.assign(
     /** As `step`, but a failure left after the retries comes back as `failed` with the reason. */
     try: <A, I, E>(
       name: string,
-      options: { readonly returns: Schema.Codec<A, I>; readonly retry?: StepRetry },
+      options: StepOptions<A, I>,
       code: Effect.Effect<A, E, InStep>,
     ): Effect.Effect<StepAttempt<A>, never, InRun> => {
       checkStepOptions(`step.try("${name}")`, options);
+      const replay = options.replay;
       return Effect.orDie(
         stepAs(
           claim(name),
           name,
-          { returns: attemptOf(options.returns), retry: options.retry },
+          {
+            returns: attemptOf(options.returns),
+            retry: options.retry,
+            replay:
+              replay === undefined || replay === "safe"
+                ? replay
+                : Effect.map(replay, (outcome) =>
+                    outcome === "retry"
+                      ? outcome
+                      : Option.map(outcome, (value): StepAttempt<A> => ({
+                          outcome: "done",
+                          value,
+                        })),
+                  ),
+          },
           code,
           (tried) =>
             tried.pipe(
@@ -355,7 +395,7 @@ export const step = Object.assign(
 const stepAs = <A, I, X, E>(
   claimed: Effect.Effect<RunContext["Service"], never, InRun>,
   name: string,
-  options: { readonly returns: Schema.Codec<A, I>; readonly retry?: StepRetry | undefined },
+  options: StepOptions<A, I>,
   code: Effect.Effect<X, E, InStep>,
   // What the step makes of its tries: by default their value, or their failure.
   settle: (tried: Effect.Effect<X, E>) => Effect.Effect<A, E> = (tried) =>
@@ -382,33 +422,95 @@ const stepAs = <A, I, X, E>(
           : Effect.failCause(cause as Cause.Cause<E>),
       ),
     );
-    return journaled(
-      run,
-      name,
-      `step/${name}`,
-      options.returns,
-      settle(
-        // A step and its retry schedule are the workflow author's own work, never sampled.
-        withoutRoutineSpans(
-          retry.times === 0
-            ? execute
-            : Effect.retry(execute, {
-                times: retry.times,
-                ...(retry.schedule === undefined ? {} : { schedule: retry.schedule }),
-              }),
-        ),
-      ).pipe(
-        // A value that does not encode fails the step, so it is never marked done first.
-        Effect.tap((value) =>
-          Effect.flatMap(
-            Effect.catch(encodeResult(value), (error) => unstorable(error, value)),
-            (json) =>
-              Effect.andThen(
-                run.store.stepEnded(run.runId, name, "completed", null),
-                // For a person reading the run.
-                Effect.ignore(run.store.stepResult(run.runId, name, json as Schema.Json)),
-              ),
+    const decodeResult = Schema.decodeUnknownEffect(resultCodec);
+    const tried = settle(
+      // A step and its retry schedule are the workflow author's own work, never sampled.
+      withoutRoutineSpans(
+        retry.times === 0
+          ? execute
+          : Effect.retry(execute, {
+              times: retry.times,
+              ...(retry.schedule === undefined ? {} : { schedule: retry.schedule }),
+            }),
+      ),
+    );
+    const recoverOrExecute = Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const previous = yield* run.store
+          .stepRecovery(run.runId, name)
+          .pipe(
+            Effect.catchDefect((error) =>
+              Effect.die(new UnconfirmedStep(`Could not read the step journal: ${text(error)}`)),
+            ),
+          );
+        let checkpointProblem: string | undefined;
+        if (previous !== undefined && previous.checkpoint !== null) {
+          const saved = previous.checkpoint;
+          const decoded = yield* Effect.try(() => JSON.parse(saved) as { value?: unknown }).pipe(
+            Effect.flatMap((checkpoint) => decodeResult(checkpoint?.value)),
+            Effect.result,
+          );
+          if (Result.isSuccess(decoded)) return decoded.success;
+          checkpointProblem = `Could not read the saved step result: ${text(decoded.failure)}`;
+        }
+        const replay = options.replay;
+        let recovered: Option.Option<A> = Option.none();
+        if (
+          previous !== undefined &&
+          (previous.status !== "failed" || checkpointProblem !== undefined) &&
+          replay !== "safe"
+        ) {
+          const observed =
+            replay === undefined
+              ? Option.none()
+              : yield* restore(
+                  Effect.provideContext(replay, run.forStep(name)).pipe(
+                    Effect.catchCause((cause) =>
+                      Cause.hasInterruptsOnly(cause)
+                        ? Effect.failCause(cause as Cause.Cause<never>)
+                        : Effect.die(
+                            new UnconfirmedStep(
+                              `Could not verify the previous attempt: ${text(Cause.squash(cause))}`,
+                            ),
+                          ),
+                    ),
+                  ),
+                );
+          if (observed !== "retry") {
+            if (Option.isNone(observed)) {
+              return yield* Effect.die(
+                new UnconfirmedStep(
+                  checkpointProblem ??
+                    "The previous attempt has no durable response. Its outcome must be confirmed before replay.",
+                ),
+              );
+            }
+            recovered = observed;
+          }
+        }
+        const value = Option.isSome(recovered) ? recovered.value : yield* restore(tried);
+        // Keep the full result until the activity reply is received, even if handoff loses that reply.
+        yield* encodeResult(value).pipe(
+          Effect.flatMap((encoded) =>
+            run.store.stepCheckpoint(run.runId, name, JSON.stringify({ value: encoded })),
           ),
+          Effect.catchCause((cause) =>
+            Effect.die(
+              new UnconfirmedStep(`Could not save the step result: ${text(Cause.squash(cause))}`),
+            ),
+          ),
+        );
+        return value;
+      }),
+    );
+    return journaled(run, name, `step/${name}`, options.returns, recoverOrExecute).pipe(
+      Effect.tap((value) =>
+        Effect.flatMap(Effect.orDie(encodeResult(value)), (json) =>
+          run.store.stepEnded(run.runId, name, "completed", null, {
+            value: (json ?? null) as Schema.Json,
+            said: undefined,
+            fromActivity: true,
+          }),
         ),
       ),
     );
@@ -1220,7 +1322,7 @@ export const layerDefinition = (definition: WorkflowDefinition, engine: EngineWo
                 claim(END_STEP, true),
                 END_STEP,
                 // A cleanup is safe to run again, and has nobody else to try it.
-                { returns: Schema.Void, retry: END_RETRY },
+                { returns: Schema.Void, retry: END_RETRY, replay: "safe" },
                 definition.onEnd(input, {
                   id: runId,
                   outcome: ended.outcome,
