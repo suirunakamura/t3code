@@ -1390,6 +1390,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             const rows = yield* claimStatement(claimsStarts && isPacing(claimNowMs));
             const row = rows[0];
             if (row === undefined) return undefined;
+            let spaced = false;
             if (
               claimsStarts &&
               row.effect_type === "provider-turn.start" &&
@@ -1400,18 +1401,26 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 FROM orchestration_v2_effect_outbox AS candidate
                 WHERE candidate.effect_id = ${row.effect_id}
               `;
-              if (paced[0]?.paced === 1) nextReleaseAt = claimNowMs + releaseIntervalMs;
+              spaced = paced[0]?.paced === 1;
+              // Reserved before the commit so the next claim already sees it.
+              if (spaced) {
+                nextReleaseAt = DateTime.toEpochMillis(yield* DateTime.now) + releaseIntervalMs;
+              }
             }
             const decoded = yield* Effect.result(rowToEffect(row));
             const bypassed = Result.isSuccess(decoded)
               ? yield* findCapBypasses(decoded.success, lane)
               : [];
-            return { row, decoded, bypassed };
+            return { row, decoded, bypassed, spaced };
           });
           while (true) {
             const claimed = yield* sql.withTransaction(claim).pipe(Effect.withTracerEnabled(false));
             if (claimed === undefined) return Option.none();
-            const { row, decoded, bypassed } = claimed;
+            const { row, decoded, bypassed, spaced } = claimed;
+            // Counted again from the commit, so a slow one does not shorten the gap.
+            if (spaced) {
+              nextReleaseAt = DateTime.toEpochMillis(yield* DateTime.now) + releaseIntervalMs;
+            }
             for (const entry of bypassed) {
               yield* Effect.logWarning(
                 "Admitted a turn start over a full cap after the wait window",
