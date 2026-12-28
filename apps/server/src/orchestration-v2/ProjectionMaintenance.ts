@@ -73,12 +73,12 @@ export class ProjectionMaintenanceV2 extends Context.Service<
 
 // Reconnect replay and command-id retries read this tail; older cursors resync from a snapshot.
 const RETAINED_EVENT_HISTORY = Duration.days(1);
-// Keep recent tool outputs for 7 days; older terminal payloads are stripped to bound DB growth.
-const DEFAULT_TOOL_OUTPUT_RETENTION_DAYS = 7;
+// Keep recent tool outputs for 1 day (matching RETAINED_EVENT_HISTORY); older terminal payloads are stripped to bound DB growth.
+const DEFAULT_TOOL_OUTPUT_RETENTION_DAYS = 1;
 // Large outputs expire after this long instead, unless early truncation is turned off.
 const DEFAULT_LARGE_OUTPUT_RETENTION_MINUTES = 60;
 const EARLY_TRUNCATION_OFF = new Set(["0", "off", "false", "disabled"]);
-const DEFAULT_LARGE_OUTPUT_THRESHOLD_BYTES = 64 * 1024;
+const DEFAULT_LARGE_OUTPUT_THRESHOLD_BYTES = 4 * 1024;
 const MIN_LARGE_OUTPUT_THRESHOLD_BYTES = 1024;
 const MAX_TOOL_OUTPUT_RETENTION_DAYS = 36_500;
 // Small pages bound work on the reader worker and synchronous fallback. 200 rows is still a
@@ -89,7 +89,7 @@ const TRUNCATE_BATCH_SIZE = 200;
 const TRUNCATE_SCAN_WINDOW = 1000;
 // Turn items change in place, so no rowid is ever finished. A pass reads this many windows and the
 // next one resumes, wrapping around at the end.
-const TRUNCATE_TURN_ITEM_WINDOWS_PER_PASS = 100;
+const TRUNCATE_TURN_ITEM_WINDOWS_PER_PASS = 500;
 // Events through this sequence hold no tool output that can still expire.
 const TOOL_OUTPUT_EVENTS_THROUGH = "tool-output-events-through";
 // The same for the early pass over large outputs, which runs ahead of the cursor above.
@@ -1155,7 +1155,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         truncatedEventCount += early.truncatedEventCount;
       }
 
-      return { truncatedTurnItemCount, truncatedEventCount };
+      return {
+        truncatedTurnItemCount,
+        truncatedEventCount,
+        hasMoreTurnItems: !cycleDone,
+      };
     });
 
     // Which of these blobs a turn item or event still points at. Read in windows off the writer.
@@ -1338,7 +1342,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           prunedThrough: prunedThroughAfter,
           retainedSequenceSpan: Math.max(0, head - prunedThroughAfter),
           backlogSequenceSpan,
-          hasMoreExpired: backlogSequenceSpan > 0,
+          hasMoreExpired: backlogSequenceSpan > 0 || truncated.hasMoreTurnItems,
         };
       },
       Effect.mapError(

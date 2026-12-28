@@ -20,8 +20,8 @@ import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenanc
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import { forkParked } from "../serverActivation.ts";
 
-// Bound each reclaim pass to one minute of churn.
-const RECLAIM_PAGES_PER_PASS = 1024;
+// Bound each reclaim pass to 64 MiB (16384 * 4 KiB) while yielding between small batches.
+const RECLAIM_PAGES_PER_PASS = 16_384;
 const RECLAIM_BATCH_SIZE = 4;
 const COMPACTION_INTERVAL = Duration.hours(6);
 // Events arrive at about a million a day, so a six-hour gap lets the backlog outgrow the pruner.
