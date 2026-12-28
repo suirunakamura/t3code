@@ -535,6 +535,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     // When each held start was last observed waiting. Same lifetime as waitReasons.
     const waitObservedAt = new Map<string, number>();
     const waitTrackingSince = DateTime.toEpochMillis(yield* DateTime.now);
+    // Delay of this process's latest retry of an effect, kept until it is claimed again.
+    const retryDelays = new Map<string, number>();
     const hostHolds = Effect.fnUntraced(function* (now: DateTime.Utc, lane?: EffectLane) {
       const holds: HostAdmissionHold[] = [];
       if (lane === "titles") return holds;
@@ -1327,6 +1329,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             }
             if (Result.isSuccess(decoded)) {
               const effect = decoded.success;
+              const retryDelayMs = retryDelays.get(effect.id);
+              retryDelays.delete(effect.id);
               if (effect.request.type === "provider-turn.start") {
                 const { runId } = effect.request;
                 const reasons = waitReasons.get(runId);
@@ -1339,14 +1343,19 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                   const nowMs = DateTime.toEpochMillis(now);
                   const createdMs = Date.parse(effect.createdAt);
                   const availableDelayMs = Math.max(0, Date.parse(effect.availableAt) - createdMs);
-                  // No worker observed this start waiting, so say what the row itself shows.
+                  // No worker observed this start waiting, so say what is known about the row.
+                  // Restart comes first: a resent start is a new row, and a start requeued
+                  // after process loss already has a second attempt.
                   const unobservedReason =
-                    effect.attemptCount > 1
-                      ? "retry_backoff"
-                      : availableDelayMs > 0
-                        ? "deferred_available_at"
-                        : createdMs < waitTrackingSince
-                          ? "server_restart"
+                    createdMs < waitTrackingSince ||
+                    effect.commandId.startsWith("command:restart-resend:")
+                      ? "server_restart"
+                      : retryDelayMs !== undefined
+                        ? retryDelayMs > 0
+                          ? "retry_backoff"
+                          : "retry_immediate"
+                        : availableDelayMs > 0
+                          ? "deferred_available_at"
                           : "not_observed";
                   void startPriority.recordWait({
                     at: nowIso,
@@ -1356,7 +1365,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                     reasons: reasons === undefined ? [unobservedReason] : [...reasons],
                     attemptCount: effect.attemptCount,
                     availableDelayMs,
-                    sinceObservedMs: observedAt === undefined ? null : nowMs - observedAt,
+                    retryDelayMs: retryDelayMs ?? null,
+                    // Another worker can observe the row while this claim is committing.
+                    sinceObservedMs:
+                      observedAt === undefined ? null : Math.max(0, nowMs - observedAt),
                     priorityTargets: priority.targets,
                   });
                 }
@@ -1609,6 +1621,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           `;
           if (rows.length === 1) {
             cancellationSignals.delete(effectId);
+            retryDelays.set(effectId, Math.max(0, delayMs));
+            // Cancelled effects are never claimed, so drop the oldest entries past a bound.
+            for (const staleId of retryDelays.keys()) {
+              if (retryDelays.size <= MAX_TRACKED_WAITS) break;
+              retryDelays.delete(staleId);
+            }
             yield* notifyAvailable();
           }
           return rows.length === 1;
