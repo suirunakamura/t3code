@@ -330,13 +330,23 @@ export class WorkflowStore extends Context.Service<
       status: "failed" | "aborted",
       reason: string,
     ) => Effect.Effect<void>;
-    /** Include a validated agent result in the same write as completion. */
+    readonly stepRecovery: (runId: string, name: string) => Effect.Effect<{
+      readonly status: StepRow["status"];
+      readonly checkpoint: string | null;
+    } | undefined>;
+    readonly stepCheckpoint: (runId: string, name: string, checkpoint: string) => Effect.Effect<void>;
+    readonly canRecoverRun: (runId: string) => Effect.Effect<boolean>;
+    /** Include the result in the same write as completion. */
     readonly stepEnded: (
       runId: string,
       name: string,
       status: "completed" | "failed",
       detail: string | null,
-      result?: { readonly value: Schema.Json; readonly said: string | undefined },
+      result?: {
+        readonly value: Schema.Json;
+        readonly said: string | undefined;
+        readonly fromActivity?: true;
+      },
     ) => Effect.Effect<void>;
     readonly waitOpened: (wait: {
       readonly runId: string;
@@ -1053,6 +1063,12 @@ export const make = Effect.gen(function* () {
                 UPDATE workflow_pool_places SET state = 'away'
                 WHERE run_id = ${runId} AND state IN ('held', 'back')
               `;
+            } else if (held === true) {
+              // An ambiguous attempt can finish while another branch is already pausing the run.
+              yield* sql`
+                UPDATE workflow_runs SET held = 1
+                WHERE run_id = ${runId} AND ended_at IS NULL AND status = 'paused' AND held = 0
+              `;
             }
             return rows;
           }),
@@ -1069,7 +1085,7 @@ export const make = Effect.gen(function* () {
         UPDATE workflow_runs SET status = 'running', detail = NULL, updated_at = ${at}
         WHERE run_id = ${runId} AND ended_at IS NULL AND status = 'paused'
           AND (${current === undefined ? 1 : 0} = 1
-            OR (pauses = ${current?.pauses ?? 0} AND updated_at = ${current?.updatedAt ?? ""}))
+            OR (held = 0 AND pauses = ${current?.pauses ?? 0} AND updated_at = ${current?.updatedAt ?? ""}))
         RETURNING run_id
       `.pipe(Effect.orDie);
       yield* PubSub.publish(changes, runId);
@@ -1214,7 +1230,7 @@ export const make = Effect.gen(function* () {
             VALUES (${runId}, ${name}, ${kind}, 'running', 1, ${at}, NULL, ${at})
             ON CONFLICT (run_id, name) DO UPDATE
             SET status = 'running', attempts = attempts + 1, detail = NULL, ended_at = NULL,
-                result_json = NULL, said = NULL,
+                result_json = NULL, said = NULL, activity_checkpoint_json = NULL,
                 started_at = excluded.started_at
             RETURNING attempts
           `;
@@ -1240,18 +1256,57 @@ export const make = Effect.gen(function* () {
         ).pipe(Effect.uninterruptible);
       },
     ),
+    stepRecovery: Effect.fn("WorkflowStore.stepRecovery")(function* (runId, name) {
+      const [row] = yield* sql<{ status: StepRow["status"]; checkpoint: string | null }>`
+        SELECT status, activity_checkpoint_json AS checkpoint
+        FROM workflow_steps WHERE run_id = ${runId} AND name = ${name}
+      `.pipe(Effect.orDie);
+      return row;
+    }),
+    stepCheckpoint: Effect.fn("WorkflowStore.stepCheckpoint")(function* (runId, name, checkpoint) {
+      yield* sql`
+        UPDATE workflow_steps SET activity_checkpoint_json = ${checkpoint}
+        WHERE run_id = ${runId} AND name = ${name}
+      `.pipe(Effect.orDie);
+    }),
+    canRecoverRun: Effect.fn("WorkflowStore.canRecoverRun")(function* (runId) {
+      const rows = yield* sql`
+        SELECT 1 FROM workflow_runs AS r
+        WHERE r.run_id = ${runId} AND r.status = 'running' AND r.ended_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM workflow_waits AS w WHERE w.run_id = r.run_id)
+          AND NOT EXISTS (
+            SELECT 1 FROM workflow_steps AS s
+            WHERE s.run_id = r.run_id AND s.kind = 'sleep' AND s.status = 'running'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM workflow_pool_places AS p
+            WHERE p.run_id = r.run_id AND p.state IN ('returning', 'back')
+          )
+      `.pipe(NodeSqliteClient.readOnly, Effect.orDie);
+      return rows.length > 0;
+    }),
     stepEnded: Effect.fn("WorkflowStore.stepEnded")(function* (runId, name, status, detail, result) {
       const at = yield* now;
       yield* write(
         runId,
         sql.withTransaction(
           Effect.gen(function* () {
-            yield* sql`
+            const fromActivity = result?.fromActivity === true;
+            const changed = yield* sql`
               UPDATE workflow_steps
               SET status = ${status}, detail = ${detail === null ? null : detailCut(detail)}, ended_at = ${at}
                 ${result === undefined ? sql`` : sql`, ${resultColumns(result.value, result.said)}`}
+                ${fromActivity ? sql`, activity_checkpoint_json = NULL` : sql``}
               WHERE run_id = ${runId} AND name = ${name}
+                ${fromActivity ? sql`
+                  AND (status != 'completed' OR result_json IS NULL)
+                  AND EXISTS (
+                    SELECT 1 FROM workflow_runs WHERE run_id = ${runId} AND ended_at IS NULL
+                  )
+                ` : sql``}
+              RETURNING name
             `;
+            if (changed.length === 0) return;
             yield* closeAttempts(runId, [name], at, "failed", detail ?? "Step failed.");
             // A step that finished is progress unless the run is already paused.
             if (status === "completed") {
