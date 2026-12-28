@@ -878,7 +878,9 @@ export const make = Effect.gen(function* () {
       return fullSweeps.enqueue(undefined);
     });
   const threadSweeps = yield* FiberSet.make<void>();
-  const threadSweepSlots = yield* Semaphore.make(8);
+  // Keep per-thread settlement sweeps below the default SQLite reader pool size (8)
+  // so burst sweeps cannot starve interactive reads (getThreadShell, SessionStore, MCP).
+  const threadSweepSlots = yield* Semaphore.make(3);
   // One sweep per thread at a time; events during a running sweep coalesce into one more pass.
   const threadSweepStates = new Map<ThreadId, "queued" | "running" | "rerun">();
   const sweepThread = (
