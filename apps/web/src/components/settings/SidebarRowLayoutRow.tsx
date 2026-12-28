@@ -849,6 +849,7 @@ function PreviewSidebar(props: { layout: SidebarRowLayout }) {
 
 const ITEM_ICONS: Record<Exclude<SidebarRowItemId, "spacer">, typeof TypeIcon> = {
   title: TypeIcon,
+  principalGoal: TypeIcon,
   projectIcon: SquareDashedIcon,
   projectName: FolderIcon,
   environment: LaptopIcon,

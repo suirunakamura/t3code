@@ -175,6 +175,7 @@ export interface ThreadRowItemContent {
   readonly tone?: { readonly foreground: string; readonly tertiary: string; readonly time: string };
   readonly environmentId: EnvironmentId;
   readonly title: string;
+  readonly principalGoal?: string | undefined;
   readonly titleColor?: string;
   readonly titleDimmed?: boolean;
   /** The list's search; the title shows its matches bold. */
@@ -211,6 +212,7 @@ export interface ThreadRowItemContent {
 
 function isTextItem(token: SidebarRowToken): boolean {
   return (
+    token.id === "principalGoal" ||
     token.id === "title" ||
     token.id === "projectName" ||
     (token.id === "environment" && token.form !== "compact") ||
@@ -295,8 +297,12 @@ export function renderThreadRowToken(
             : { fallbackProjects: content.projectIconFallbacks })}
         />
       );
-    case "projectName":
-      if (!content.project?.title) return null;
+    case "principalGoal":
+    case "projectName": {
+      const text = token.id === "principalGoal"
+        ? content.principalGoal && `#1 ${content.principalGoal}`
+        : content.project?.title;
+      if (!text) return null;
       return (
         <Text
           fontSize={13}
@@ -307,9 +313,10 @@ export function renderThreadRowToken(
           ellipsizeMode="tail"
           style={dimStyle}
         >
-          {content.project.title}
+          {text}
         </Text>
       );
+    }
     case "environment": {
       if (content.environmentLabel === null) return null;
       const iconName = content.environmentMachine

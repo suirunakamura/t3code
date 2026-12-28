@@ -2161,6 +2161,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   const rowItemContent: ThreadRowItemContent = {
     environmentId: thread.environmentId,
     title: thread.title,
+    principalGoal: thread.principalGoal,
     titleClassName: cn(
       "text-base",
       !recede && "font-t3-medium",
@@ -2727,6 +2728,7 @@ export function useThreadRowMetrics() {
 export interface ThreadRowItemContent {
   readonly environmentId: EnvironmentId;
   readonly title: string;
+  readonly principalGoal?: string | undefined;
   readonly titleClassName: string;
   readonly project:
     | (Pick<
@@ -2803,6 +2805,12 @@ export function threadRowItemNode(
 ): ReactNode {
   const { metrics, tone, project, pr, agents } = content;
   switch (token.id) {
+    case "principalGoal":
+      return content.principalGoal ? (
+        <Text className={cn("text-xs", tone.text)} numberOfLines={1}>
+          #1 {content.principalGoal}
+        </Text>
+      ) : null;
     case "title":
       return (
         <Text
@@ -2998,6 +3006,7 @@ export function threadRowItemNode(
 }
 
 const isTextItem = (token: SidebarRowToken) =>
+  token.id === "principalGoal" ||
   token.id === "title" ||
   token.id === "projectName" ||
   ((token.id === "branch" || token.id === "environment") && token.form !== "compact");

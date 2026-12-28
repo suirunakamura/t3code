@@ -33,6 +33,7 @@ import {
   type OrchestrationV2CreationSource,
   type OrchestrationV2LinkedSender,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadTranscript,
@@ -53,6 +54,7 @@ import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2Pend
 import { latestUnheldRun, runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -71,6 +73,7 @@ import * as CommandOutputHub from "./CommandOutputHub.ts";
 import { makeToolOutputSpill } from "./toolOutputSpill.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
+import { makePrincipalGoalReader } from "./StartPriority.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
@@ -2332,6 +2335,23 @@ const make = Effect.gen(function* () {
       Effect.ignore,
     );
 
+  // Overlay after decoding, outside SQLite transactions and persisted shell caches.
+  const readGoals = Effect.promise(makePrincipalGoalReader(yield* HostProcess.Environment));
+  const withGoal = (goals: ReadonlyMap<string, string>) => (thread: OrchestrationV2ThreadShell) => {
+    const principalGoal = goals.get(thread.id);
+    return principalGoal ? { ...thread, principalGoal } : thread;
+  };
+  const withGoals = (snapshot: OrchestrationV2ThreadShellSnapshot) =>
+    Effect.map(readGoals, (goals) =>
+      goals.size === 0
+        ? snapshot
+        : {
+            ...snapshot,
+            threads: snapshot.threads.map(withGoal(goals)),
+            archivedThreads: snapshot.archivedThreads.map(withGoal(goals)),
+          },
+    );
+
   return ThreadManagementService.of({
     restoreThreadWorktree,
     ensureLegacyTranscript,
@@ -2426,13 +2446,22 @@ const make = Effect.gen(function* () {
     getThreadSnapshotWindow,
     getProjectThreadRecords,
     getAgentAwarenessSnapshot: orchestrator.getAgentAwarenessSnapshot,
-    getShellSnapshot: orchestrator.getShellSnapshot,
+    getShellSnapshot: (options) =>
+      orchestrator.getShellSnapshot(options).pipe(Effect.flatMap(withGoals)),
     listActiveSubagentThreadIds: orchestrator.listActiveSubagentThreadIds,
     countThreads: orchestrator.countThreads,
     listActiveShellIndex: orchestrator.listActiveShellIndex,
     listOlderSettledThreads: orchestrator.listOlderSettledThreads,
-    readShellSnapshot: orchestrator.readShellSnapshot,
-    getThreadShell: orchestrator.getThreadShell,
+    readShellSnapshot: (options) =>
+      orchestrator.readShellSnapshot(options).pipe(Effect.map(Effect.flatMap(withGoals))),
+    getThreadShell: (threadId) =>
+      orchestrator.getThreadShell(threadId).pipe(
+        Effect.flatMap((thread) =>
+          thread === null
+            ? Effect.succeed(null)
+            : Effect.map(readGoals, (goals) => withGoal(goals)(thread)),
+        ),
+      ),
     findAppOwnedTaskThreadId: orchestrator.findAppOwnedTaskThreadId,
     listAppOwnedChildThreadIds: Effect.fn("ThreadManagementService.listAppOwnedChildThreadIds")(
       function (threadId) {

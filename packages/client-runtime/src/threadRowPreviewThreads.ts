@@ -277,6 +277,7 @@ function previewThread(
     id,
     projectId: project.id,
     title: title,
+    principalGoal: context.resolve(msg("Ship the next release")),
     providerInstanceId,
     modelSelection: { instanceId: providerInstanceId, model: "preview" },
     runtimeMode: "full-access",

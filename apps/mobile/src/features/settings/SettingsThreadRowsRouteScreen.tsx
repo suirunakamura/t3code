@@ -87,6 +87,7 @@ function useSampleChipContent(): ThreadRowItemContent {
   return {
     environmentId: SAMPLE_ENVIRONMENT_ID,
     title,
+    principalGoal: gt`Ship the next release`,
     titleClassName: "text-base font-t3-medium text-foreground",
     project: {
       title: "t3code",
