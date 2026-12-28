@@ -2191,7 +2191,6 @@ export const layer: Layer.Layer<
           }
           if (event.type === "turn.terminal") {
             yield* Ref.set(terminalEvent, event);
-            if (!firstOutputSeen) input.onFirstOutput?.();
             const pending = usage.finish();
             if (pending) yield* flushUsage(pending);
           }
@@ -2678,6 +2677,13 @@ export const layer: Layer.Layer<
             ),
             Effect.ensuring(endPreviewActivity),
             Effect.ensuring(eventSubscription.close),
+            // However the run ended (terminal event, failed start or ingestion), report once
+            // that no output will come.
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (!firstOutputSeen) input.onFirstOutput?.();
+              }),
+            ),
           );
 
         // A provider turn is a sign that the session is still alive. Keep

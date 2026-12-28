@@ -3718,6 +3718,7 @@ export const layer: Layer.Layer<
           if (providerTurn !== undefined) {
             stages.mark("ready");
             startupEndedAt = clock.currentTimeMillisUnsafe();
+            // oxlint-disable-next-line effecttsgo/global-timers-in-effect -- observation deadline outlives the start scope
             deadline = setTimeout(
               () => recordStages(undefined, "output_observation_timeout"),
               60_000,
