@@ -1875,7 +1875,16 @@ export const layer = (
         ? WorkflowEngine.layerMemory
         : ClusterWorkflowEngine.layer.pipe(
             // Merged so the sweep can prune ended runs' journals from the same storage.
-            Layer.provideMerge(SingleRunner.layer({ runnerStorage: "sql" })),
+            Layer.provideMerge(
+              SingleRunner.layer({
+                runnerStorage: "sql",
+                // Effect uses this interval as the refresh deadline and caps it at one third of the lease.
+                shardingConfig: {
+                  shardLockRefreshInterval: Duration.seconds(25),
+                  shardLockExpiration: Duration.seconds(90),
+                },
+              }),
+            ),
           ),
     ),
     Layer.provide(Layer.succeed(SqlClient.SafeIntegers, true)),
