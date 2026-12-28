@@ -3633,6 +3633,8 @@ export const layer: Layer.Layer<
                   : { firstOutputAt: new Date(firstOutputAt).toISOString() }),
               },
               startupEndedAt ?? clock.currentTimeMillisUnsafe(),
+              process.env,
+              firstOutputAt ?? clock.currentTimeMillisUnsafe(),
             );
           } catch {
             // A diagnostic failure must not stop a turn or its event stream.

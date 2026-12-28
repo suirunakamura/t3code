@@ -23,8 +23,12 @@ export const makeStartStages = (nowMs: () => number) => {
     stages,
     /** Called with the first output time, or with none when the run ends without output. */
     firstOutput: undefined as ((at?: number) => void) | undefined,
-    /** The first time a stage is reached wins; a restarted attempt does not move it. */
+    /**
+     * The first time a stage is reached wins, except that a CLI relaunched before it
+     * reported init replaces `cliSpawned`, so the pair describes one process.
+     */
     mark: (stage: string) => {
+      if (stage === "cliSpawned" && stages.cliInit === undefined) delete stages[stage];
       stages[stage] ??= nowMs() - startedAt;
     },
   };
@@ -40,9 +44,11 @@ export const writeStartStages = (
   entry: Readonly<Record<string, unknown>>,
   endedAt: number,
   environment: Readonly<Record<string, string | undefined>> = process.env,
+  /** First output, run end or observation deadline; a slow first reply is logged too. */
+  observedAt: number = endedAt,
 ) => {
   pendingWrite = pendingWrite
-    .then(() => append(record, entry, endedAt, environment))
+    .then(() => append(record, entry, endedAt, environment, observedAt))
     .catch(() => undefined);
   return pendingWrite;
 };
@@ -52,9 +58,10 @@ const append = async (
   entry: Readonly<Record<string, unknown>>,
   endedAt: number,
   environment: Readonly<Record<string, string | undefined>>,
+  observedAt: number,
 ) => {
   const totalMs = endedAt - record.startedAt;
-  if (totalMs < SLOW_START_MS) return;
+  if (Math.max(totalMs, observedAt - record.startedAt) < SLOW_START_MS) return;
   const stateDir =
     environment.MACCTL_STATE_DIR?.trim() ||
     NodePath.join(NodeOS.homedir(), ".t3", "ops-state", "macctl");

@@ -1921,7 +1921,6 @@ export const makeClaudeQueryRunner = (
       const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions) => {
         const child = spawnProcess(spawnOptions);
         spawnedProcess = child;
-        input.onSpawn?.();
         // A spawn that fails emits only "error".
         const releaseAgent = portDiscovery.trackAgent();
         child.once("exit", releaseAgent);
@@ -1935,6 +1934,7 @@ export const makeClaudeQueryRunner = (
               resolve();
             });
         });
+        input.onSpawn?.();
         return child;
       };
       const queryRuntime = yield* Effect.uninterruptibleMask((restore) =>
@@ -15745,12 +15745,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     !context.receivedInit
                   ) {
                     firstInit = true;
-                    turnInput.onStartStage?.("cliInit");
                     context.openedPermissionMode =
                       message.permissionMode ?? context.openedPermissionMode;
                     context.receivedInit = true;
                     context.capabilities = new Set(message.capabilities ?? []);
                     context.claudeCodeVersion = message.claude_code_version;
+                    turnInput.onStartStage?.("cliInit");
                     if (
                       shouldResume &&
                       !claudeResumeRestoresModelLedger(message.claude_code_version)
