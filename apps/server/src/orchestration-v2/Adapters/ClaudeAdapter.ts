@@ -15,7 +15,10 @@ import {
   formatSearchToolLabel,
 } from "@t3tools/shared/toolActivity";
 import { field, text } from "../unknownField.ts";
-import { shouldPrepareBackgroundCompaction } from "../BackgroundCompaction.ts";
+import {
+  canPrepareBackgroundCompaction,
+  shouldPrepareBackgroundCompaction,
+} from "../BackgroundCompaction.ts";
 import { mergeWorkflowAgentMetadata, type WorkflowAgentMetadata } from "../workflowAgentAnswers.ts";
 import {
   initialWorkflowAgentTranscriptCursor,
@@ -16123,6 +16126,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             };
             if (
               !(yield* backgroundCompactionEnabled) ||
+              // Claiming turns off Claude's own precompute, so threads T3 never copies must not claim.
+              !canPrepareBackgroundCompaction(turnInput.appThread) ||
               (querySession.query.claimBackgroundCompaction !== undefined &&
                 !(yield* querySession.query.claimBackgroundCompaction))
             ) {
