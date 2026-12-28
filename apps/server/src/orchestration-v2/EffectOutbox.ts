@@ -259,8 +259,6 @@ export const SETTLED_EFFECT_RETENTION = Duration.days(7);
 const PRUNE_BATCH_SIZE = 500;
 const DEFER_LOG_INTERVAL_MS = 60_000;
 const PRIORITY_AGING_MS = 10 * 60_000;
-// How long after the last observed hold releases stay spaced out.
-const PACED_DRAIN_MS = 60_000;
 const RECORDED_WAIT_MS = 5_000;
 const MAX_TRACKED_WAITS = 1_000;
 const admissionDeferObservations = Metric.counter(
@@ -499,8 +497,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             Effect.cachedWithTTL(Duration.seconds(1)),
           );
     const startPriority = makeStartPriority(environment);
-    // Held starts all become claimable the moment the hold clears, so release them one at a
-    // time until the backlog has had a chance to drain. 0 turns the spacing off.
+    // Held starts all become claimable the moment a hold clears, and no worker reliably sees that
+    // moment, so autonomous starts are always at least this far apart. 0 turns the spacing off.
     const releaseIntervalSetting = Number(
       environment.T3_OUTBOX_HELD_RELEASE_INTERVAL_MS?.trim() || "2000",
     );
@@ -508,9 +506,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       Number.isFinite(releaseIntervalSetting) && releaseIntervalSetting > 0
         ? releaseIntervalSetting
         : 0;
-    let pacedUntil = 0;
     let nextReleaseAt = 0;
-    const isPacing = (nowMs: number) => nowMs < pacedUntil && nowMs < nextReleaseAt;
+    const isPacing = (nowMs: number) => nowMs < nextReleaseAt;
     // The ranked threads, their child threads, and the step threads of the workflow runs those
     // threads own (`workflow_runs.owner` is `thread:<id>`; a handoff run inherits its parent's).
     // Resolved ahead of the claim so the claim itself only tests membership.
@@ -1300,14 +1297,6 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const nowIso = DateTime.formatIso(now);
           const host = yield* hostHolds(now, lane);
           const heldByAdmission = admissionHold(now, host, lane);
-          // Workers that are busy with other work may not look again before the hold clears.
-          if (
-            releaseIntervalMs > 0 &&
-            host.length > 0 &&
-            (lane === undefined || lane === "turns")
-          ) {
-            pacedUntil = DateTime.toEpochMillis(now) + retryMs + PACED_DRAIN_MS;
-          }
           const eligible = (pacing: boolean) => sql`
             FROM orchestration_v2_effect_outbox AS candidate
             WHERE ${claimableCandidatePredicate(host, nowIso, excludeRestartContinuations, lane, delegateFilter)}
@@ -1404,18 +1393,14 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             if (
               claimsStarts &&
               row.effect_type === "provider-turn.start" &&
-              claimNowMs < pacedUntil
+              releaseIntervalMs > 0
             ) {
               const paced = yield* sql<{ readonly paced: number }>`
                 SELECT ${deferrableStart} AS paced
                 FROM orchestration_v2_effect_outbox AS candidate
                 WHERE candidate.effect_id = ${row.effect_id}
               `;
-              if (paced[0]?.paced === 1) {
-                nextReleaseAt = claimNowMs + releaseIntervalMs;
-                // A backlog longer than the drain window stays spaced until it stops being claimed.
-                pacedUntil = Math.max(pacedUntil, claimNowMs + PACED_DRAIN_MS);
-              }
+              if (paced[0]?.paced === 1) nextReleaseAt = claimNowMs + releaseIntervalMs;
             }
             const decoded = yield* Effect.result(rowToEffect(row));
             const bypassed = Result.isSuccess(decoded)
@@ -1582,9 +1567,6 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               const capRetryAt = DateTime.add(now, { milliseconds: retryMs });
               if (Option.isNone(retryAt) || DateTime.isLessThan(capRetryAt, retryAt.value)) {
                 retryAt = Option.some(capRetryAt);
-              }
-              if (releaseIntervalMs > 0) {
-                pacedUntil = DateTime.toEpochMillis(now) + retryMs + PACED_DRAIN_MS;
               }
               const holds: AdmissionHold[] = [...host];
               if (held[0].concurrency)
