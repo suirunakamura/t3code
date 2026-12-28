@@ -22,6 +22,7 @@ import * as Stream from "effect/Stream";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
+  canPrepareBackgroundCompaction,
   invalidatesBackgroundCompaction,
   shouldPrepareBackgroundCompaction,
   type BackgroundCompactionSource,
@@ -37,7 +38,7 @@ type Owner = Pick<
   "discardPreparedCompaction" | "applyPreparedCompaction"
 >;
 type Skipped = { readonly attempt: RunAttemptId } & (
-  | { readonly reason: "failed" }
+  | { readonly reason: "failed" | "ineligible" }
   | { readonly reason: "no-cut"; readonly inputTokens: number }
 );
 type Copy = PreparedBackgroundCompaction & { readonly owner: Owner };
@@ -239,11 +240,18 @@ export const make = Effect.gen(function* () {
         run.providerThreadId !== input.providerThreadId
       )
         return;
-      const { providerThreads } = yield* projections.getThreadRecords(
+      const { thread, providerThreads } = yield* projections.getThreadRecords(
         input.threadId,
         ["providerThreads"],
         { providerThreadIds: [input.providerThreadId] },
       );
+      if (!canPrepareBackgroundCompaction(thread)) {
+        input.skipped.set(input.providerThreadId, {
+          attempt: input.runAttemptId,
+          reason: "ineligible",
+        });
+        return;
+      }
       const providerThread = providerThreads.find(
         (candidate) => candidate.id === input.providerThreadId,
       );
@@ -492,7 +500,7 @@ export const make = Effect.gen(function* () {
       const last = skipped.get(start.providerThreadId);
       if (
         last?.attempt === event.payload.runAttemptId &&
-        (last.reason === "failed" || last.inputTokens === inputTokens)
+        (last.reason !== "no-cut" || last.inputTokens === inputTokens)
       )
         return;
       if (!(yield* compactions.reserve(start))) return;
