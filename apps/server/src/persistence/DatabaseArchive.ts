@@ -193,21 +193,36 @@ const plan = Effect.fn("DatabaseArchive.plan")(function* (
   cutoff: string,
   archivePath: string,
 ) {
+  const { tables, runThreadLinks, hasParentRun, unknownRunTables } = yield* readTables(sql);
   const blocking = ACTIVE_RUN_STATUSES;
   const candidates = yield* sql<{ readonly thread_id: string }>`
     SELECT thread.thread_id
     FROM orchestration_v2_projection_threads AS thread
     WHERE thread.deleted_at IS NULL
       AND thread.updated_at < ${cutoff}
+      AND CASE WHEN json_valid(thread.payload_json)
+        THEN json_extract(thread.payload_json, '$.pinnedAt') IS NULL ELSE 0 END
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_v2_projection_runs AS run
         WHERE run.thread_id = thread.thread_id AND run.status IN ${sql.in(blocking)}
       )
     ORDER BY thread.thread_id
   `;
-  const candidateIds = new Set(candidates.map((row) => row.thread_id));
+  // Disabled tasks can be re-enabled. An unbound task can still be waiting for a turn's outcome.
+  const scheduledThreadIds = new Set<string>();
+  const scheduledTasks = tables.find(({ table }) => table === "scheduled_tasks");
+  for (const column of scheduledTasks?.references ?? []) {
+    if (column !== "thread_id" && column !== "pending_outcome_thread_id") continue;
+    const name = quote(column);
+    const destinations = yield* sql.unsafe<{ readonly thread_id: string }>(
+      `SELECT DISTINCT ${name} AS thread_id FROM main.scheduled_tasks WHERE ${name} IS NOT NULL`,
+    );
+    for (const { thread_id } of destinations) scheduledThreadIds.add(thread_id);
+  }
+  const candidateIds = new Set(
+    candidates.map(({ thread_id }) => thread_id).filter((id) => !scheduledThreadIds.has(id)),
+  );
   const components = new Components();
-  const { tables, runThreadLinks, hasParentRun, unknownRunTables } = yield* readTables(sql);
   for (const { table, references } of tables) {
     const owner = references.includes("thread_id") ? "thread_id" : references[0];
     if (owner === undefined) continue;
