@@ -1299,7 +1299,7 @@ export const make = Effect.gen(function* () {
                 ${fromActivity ? sql`, activity_checkpoint_json = NULL` : sql``}
               WHERE run_id = ${runId} AND name = ${name}
                 ${fromActivity ? sql`
-                  AND (status != 'completed' OR result_json IS NULL)
+                  AND (status != 'completed' OR result_json IS NULL OR activity_checkpoint_json IS NOT NULL)
                   AND EXISTS (
                     SELECT 1 FROM workflow_runs WHERE run_id = ${runId} AND ended_at IS NULL
                   )

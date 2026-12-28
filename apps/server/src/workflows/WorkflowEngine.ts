@@ -89,6 +89,8 @@ import * as WorkflowStore from "./WorkflowStore.ts";
 import { routineSpan, withoutRoutineSpans } from "@t3tools/shared/observability";
 
 const SWEEP_EVERY = Duration.seconds(15);
+// A stuck suspension should keep recovering after a transient outage without a hot retry loop.
+const SUSPENSION_RETRY_DELAYS_MS = [15_000, 30_000, 60_000, 120_000, 300_000] as const;
 const STOP_RETRY_EVERY = Duration.seconds(30);
 // A remote peer may need time both to answer its probe and to start an MCP session.
 const STOP_TIMEOUT = Duration.seconds(30);
@@ -945,15 +947,19 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   });
   const resume: Workflows["Service"]["resume"] = (runId) => resumeRun(runId);
 
+  const suspensionRetries = new Map<string, { delayIndex: number; retryAt: number }>();
   const isRecoverableSuspension = Schema.is(
     Schema.Struct({ _tag: Schema.Literal("Suspended"), failed: Schema.optional(Schema.Boolean) }),
   );
   const recoverSuspension = Effect.fn("WorkflowEngine.recoverSuspension")(function* (
     row: WorkflowStore.RunRow,
+    now: number,
   ) {
     if (row.status !== "running" || Option.isNone(messages) || Option.isNone(sharding)) return;
-    const cluster = sharding.value;
     const runId = row.run_id;
+    const retry = suspensionRetries.get(runId);
+    if (retry !== undefined && now < retry.retryAt) return;
+    const cluster = sharding.value;
     const entityId = EntityId.make(runId);
     const address = EntityAddress.make({
       entityId,
@@ -964,9 +970,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       .requestIdForPrimaryKey({ address, tag: "run", id: "" })
       .pipe(Effect.orDie);
     if (Option.isNone(request)) return;
-    const replies = yield* messages.value
-      .repliesForUnfiltered([request.value])
-      .pipe(Effect.orDie);
+    const replies = yield* messages.value.repliesForUnfiltered([request.value]).pipe(Effect.orDie);
     const reply = replies.at(-1);
     if (
       reply?._tag !== "WithExit" ||
@@ -981,21 +985,32 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     }
     if (resuming.has(runId) || cancelling.has(runId) || link.inFlight.busy(runId)) return;
     holdResuming(runId);
+    const delayIndex = Math.min(
+      (retry?.delayIndex ?? -1) + 1,
+      SUSPENSION_RETRY_DELAYS_MS.length - 1,
+    );
+    suspensionRetries.set(runId, {
+      delayIndex,
+      retryAt: now + SUSPENSION_RETRY_DELAYS_MS[delayIndex]!,
+    });
     yield* Effect.gen(function* () {
       // Another wake may already have advanced the run. Reset only the non-failed reply we read.
       const reset = yield* cluster
         .reset(request.value, { expectedReplyId: Snowflake.Snowflake(reply.id) })
         .pipe(Effect.orDie);
-      if (reset) {
-        yield* cluster.pollStorage;
-        yield* Effect.logInfo("Resumed a suspended workflow with no pending wait", { runId });
-      }
+      // A successful call can also mean the reply changed and the guard left it alone.
+      if (reset) yield* cluster.pollStorage;
+      if (!reset)
+        yield* Effect.logWarning("Could not reset a suspended workflow request", { runId });
     }).pipe(Effect.ensuring(Effect.sync(() => releaseResuming(runId))));
     yield* wakeClaimed(runId);
   });
 
   /** Match the durable run state to a suspension that the engine recorded. */
-  const reconcile = Effect.fn("WorkflowEngine.reconcile")(function* (row: WorkflowStore.RunRow) {
+  const reconcile = Effect.fn("WorkflowEngine.reconcile")(function* (
+    row: WorkflowStore.RunRow,
+    now: number,
+  ) {
     if (resuming.has(row.run_id)) return;
     const engine = byTag.get(row.engine_tag);
     if (engine === undefined) {
@@ -1018,7 +1033,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       return;
     }
     if (Option.isNone(result) || result.value._tag !== "Suspended") return;
-    if (result.value.failed !== true) return yield* recoverSuspension(row);
+    if (result.value.failed !== true) return yield* recoverSuspension(row, now);
     if (resuming.has(row.run_id) || (yield* store.placesReturning(row.run_id))) return;
     const cause = result.value.cause;
     // Held as it was: a run that waited for a person still does.
@@ -1168,11 +1183,13 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       }
     }
     const possiblyEnded = new Set(dispatched);
+    const noLongerRunning = new Set(suspensionRetries.keys());
     for (const status of ["running", "waiting", "paused"] as const) {
       for (const row of yield* store.everyRun(status)) {
         possiblyEnded.delete(row.run_id);
+        if (status === "running") noLongerRunning.delete(row.run_id);
         if (status !== "paused") {
-          yield* isolateRegistration(row.run_id, reconcile(row));
+          yield* isolateRegistration(row.run_id, reconcile(row, DateTime.toEpochMillis(at)));
           continue;
         }
         const due = resumesAt(row);
@@ -1180,6 +1197,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
         yield* isolateRegistration(row.run_id, Effect.ignore(resumeRun(row.run_id, row)));
       }
     }
+    for (const runId of noLongerRunning) suspensionRetries.delete(runId);
     // A run can move between statuses during these reads, so confirm it has ended.
     for (const runId of possiblyEnded) {
       const row = yield* store.run(runId);
