@@ -1,3 +1,4 @@
+import * as Config from "effect/Config";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import {
   isIntermediateCheckpointBaseline,
@@ -16,7 +17,11 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { HANDOFF_COMMAND_OUTPUT_CHARS } from "@t3tools/provider-core/server/handoffBudget";
 import { makeThreadFind } from "./ThreadFind.ts";
 import { makeToolOutputSpill } from "./toolOutputSpill.ts";
-import { decompressTurnItemPayload, outputCompressionPath } from "./turnItemOutputCompression.ts";
+import {
+  compressTurnItemPayload,
+  decompressTurnItemPayload,
+  outputCompressionPath,
+} from "./turnItemOutputCompression.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
 import { truncatedCommandNotificationPrefix } from "@t3tools/shared/toolActivity";
 import type {
@@ -2847,6 +2852,11 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
     const sql = yield* SqlClient.SqlClient;
     const digests = yield* Digest.Digest;
     const toolOutput = yield* makeToolOutputSpill;
+    const compressOutput = yield* Config.String("T3_SQLITE_COMPRESS_TURN_ITEM_OUTPUT").pipe(
+      Config.withDefault(""),
+      Effect.map((value) => value === "1"),
+      Effect.orElseSucceed(() => false),
+    );
 
     // SQLite uses the partial conversation index of migration 082 only for this exact predicate.
     const CONVERSATION_INDEX_EXCLUDED_TYPES = sql.literal(
@@ -3842,7 +3852,31 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 encoded ??
                 (yield* encodeTurnItemPayload(yield* toolOutput.spillItem(event.payload)));
               const updatedAt = yield* encodePayloadTimestamp(event.payload.updatedAt);
-              const payload = encoded === undefined ? payloadJson : insertedPayload;
+              // Code Mode widgets are `execute` items, which only the output names.
+              const inlineWorkOutput =
+                event.payload.type === "dynamic_tool" &&
+                (isInlineWorkOutput(payloadJson) ||
+                  homeWidgetIdFromToolItem(event.payload) !== undefined);
+              let payload: string | Statement.Fragment =
+                encoded === undefined ? payloadJson : insertedPayload;
+              if (
+                compressOutput &&
+                !isOrchestrationV2WorkActive(event.payload.status) &&
+                (event.payload.type === "command_execution" ||
+                  (event.payload.type === "dynamic_tool" &&
+                    !inlineWorkOutput &&
+                    // Attachment GC finds preview recordings through a raw JSON marker.
+                    !/preview.recording.stop/i.test(payloadJson)))
+              ) {
+                const compressed = compressTurnItemPayload(payloadJson);
+                if (compressed !== undefined) {
+                  // The fast writer assigns the ordinal in SQLite after preparing the event JSON.
+                  payload =
+                    ordinal === undefined
+                      ? compressed
+                      : sql`json_set(${compressed}, '$.ordinal', ${ordinal})`;
+                }
+              }
               const insert = sql`
               INSERT INTO orchestration_v2_projection_turn_items (
                 turn_item_id,
@@ -3873,14 +3907,7 @@ const layerLive: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreServices> 
                 ${event.payload.status},
                 ${updatedAt},
                 ${payload},
-                ${
-                  event.payload.type === "dynamic_tool" &&
-                  // Code Mode widgets are `execute` items, which only the output names.
-                  (isInlineWorkOutput(payloadJson) ||
-                    homeWidgetIdFromToolItem(event.payload) !== undefined)
-                    ? 1
-                    : 0
-                }
+                ${inlineWorkOutput ? 1 : 0}
             `;
               const full = sql`
               ON CONFLICT(turn_item_id)
