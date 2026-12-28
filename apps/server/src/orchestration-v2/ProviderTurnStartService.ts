@@ -3254,7 +3254,11 @@ export const layer: Layer.Layer<
                 }),
             persist: persistHandoff,
           });
-          if (!(yield* isCurrentAttemptInStatus("running"))) return;
+          if (!(yield* isCurrentAttemptInStatus("running"))) {
+            // The provider is never prompted here, so close the slow-start record.
+            stages.firstOutput?.();
+            return;
+          }
           const start = compact ? session.compactThread! : session.startTurn;
           const activeSideChatHandoff = sideChatHandoffForThread(targetThread);
           const pendingSideChatHandoff =
