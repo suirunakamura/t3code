@@ -431,7 +431,14 @@ export const make = Effect.fn("WorkflowRuntime.make")(function* <E, R>(
       const next = Deferred.makeUnsafe<Workflows.Workflows["Service"]>();
       ready = next;
       const previous = running;
-      if (engineScope !== undefined) yield* Scope.close(engineScope, Exit.void);
+      if (engineScope !== undefined) {
+        yield* Effect.logInfo("Replacing workflow engine after a definition reload", {
+          directory,
+          previous: previous.map(engineTag),
+          next: definitions.map(engineTag),
+        });
+        yield* Scope.close(engineScope, Exit.void);
+      }
       engineScope = undefined;
       running = [];
       if (definitions.length === 0 && !imported && !(yield* kept)) {
