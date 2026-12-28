@@ -1934,6 +1934,7 @@ export const makeClaudeQueryRunner = (
               resolve();
             });
         });
+        input.onSpawn?.();
         return child;
       };
       const queryRuntime = yield* Effect.uninterruptibleMask((restore) =>
@@ -15614,6 +15615,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   options: queryOptions,
                   ...(turnInput.resume ? { resume: true } : {}),
                   onStartupPhase: (phase) => reportStartupPhase(phase ?? openPhase),
+                  onSpawn: () => turnInput.onStartStage?.("cliSpawned"),
                 })
                 .pipe(
                   Effect.map((querySession) => ({ program, querySession })),
@@ -15748,6 +15750,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     context.receivedInit = true;
                     context.capabilities = new Set(message.capabilities ?? []);
                     context.claudeCodeVersion = message.claude_code_version;
+                    turnInput.onStartStage?.("cliInit");
                     if (
                       shouldResume &&
                       !claudeResumeRestoresModelLedger(message.claude_code_version)
