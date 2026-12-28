@@ -2009,7 +2009,9 @@ export const make = Effect.gen(function* () {
       const { owner, name } = parseRepositorySelector(input.repository);
       const runs: GitHubWorkflowRunApproval[] = [];
       for (let page = 1; runs.length <= workflowApprovalLimit; page++) {
-        const read: GitHubWorkflowRunPage = yield* revalidatedRestRead({
+        // Not revalidated: pinning a credential would stop the fallback from an App that
+        // cannot reach this repository to the personal sign-in.
+        const read: GitHubWorkflowRunPage = yield* restRead({
           cwd: input.cwd,
           host: input.host,
           operation: "listWorkflowRunsRequiringApproval",
