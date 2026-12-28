@@ -436,21 +436,30 @@ const stepAs = <A, I, X, E>(
     );
     const recoverOrExecute = Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        const previous = yield* run.store.stepRecovery(run.runId, name);
+        const previous = yield* run.store
+          .stepRecovery(run.runId, name)
+          .pipe(
+            Effect.catchDefect((error) =>
+              Effect.die(new UnconfirmedStep(`Could not read the step journal: ${text(error)}`)),
+            ),
+          );
+        let checkpointProblem: string | undefined;
         if (previous !== undefined && previous.checkpoint !== null) {
           const saved = previous.checkpoint;
-          return yield* Effect.try(() => JSON.parse(saved) as { value?: unknown }).pipe(
+          const decoded = yield* Effect.try(() => JSON.parse(saved) as { value?: unknown }).pipe(
             Effect.flatMap((checkpoint) => decodeResult(checkpoint?.value)),
-            Effect.mapError(
-              (error) =>
-                new UnconfirmedStep(`Could not read the saved step result: ${text(error)}`),
-            ),
-            Effect.orDie,
+            Effect.result,
           );
+          if (Result.isSuccess(decoded)) return decoded.success;
+          checkpointProblem = `Could not read the saved step result: ${text(decoded.failure)}`;
         }
         const replay = options.replay;
         let recovered: Option.Option<A> = Option.none();
-        if (previous !== undefined && previous.status !== "failed" && replay !== "safe") {
+        if (
+          previous !== undefined &&
+          (previous.status !== "failed" || checkpointProblem !== undefined) &&
+          replay !== "safe"
+        ) {
           const observed =
             replay === undefined
               ? Option.none()
@@ -471,7 +480,8 @@ const stepAs = <A, I, X, E>(
             if (Option.isNone(observed)) {
               return yield* Effect.die(
                 new UnconfirmedStep(
-                  "The previous attempt has no durable response. Its outcome must be confirmed before replay.",
+                  checkpointProblem ??
+                    "The previous attempt has no durable response. Its outcome must be confirmed before replay.",
                 ),
               );
             }
