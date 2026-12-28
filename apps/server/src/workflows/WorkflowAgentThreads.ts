@@ -399,7 +399,8 @@ const make = Effect.gen(function* () {
           commandId: CommandId.make(
             `workflow:interrupt:${thread}:${target.turnId ?? ""}:${yield* Clock.currentTimeMillis}`,
           ),
-          reason: "Its workflow run was cancelled",
+          reason: options?.reason ?? "Stopped by a workflow without a reason",
+          stopActor: options?.actor ?? "workflow",
           ...(target.turnId === undefined
             ? {}
             : { runId: target.turnId as RunId, followRestart: true }),

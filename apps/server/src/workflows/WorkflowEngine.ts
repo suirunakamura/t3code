@@ -1087,7 +1087,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     yield* placesTaken(unwoken.filter((place) => !resuming.has(place.run_id)));
     // A cancel that was cut short before it reached what the run had invoked.
     for (const child of yield* store.orphans) {
-      yield* cancelRun(child, "the run that invoked it was cancelled", false);
+      yield* cancelRun(child, "The run that invoked it was cancelled", false, `workflow:${child.parent_run_id}`);
     }
     // A run that ended without its parent hearing of it. Telling twice is harmless.
     for (const child of yield* store.untold) yield* ended(child.run_id);
@@ -1542,7 +1542,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
   });
 
   /** A step in flight cannot be interrupted, so the agent it waits on is stopped instead. */
-  const stopSteps = Effect.fn("WorkflowEngine.stopSteps")(function* (runId: string) {
+  const stopSteps = Effect.fn("WorkflowEngine.stopSteps")(function* (runId: string, reason?: string) {
     // A launch already in flight can still record its turn after the run is cancelled.
     const idleBeforeStops = !link.inFlight.busy(runId);
     // A start still in flight records its own turn.
@@ -1552,7 +1552,11 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       threads,
       ({ name, turn }) =>
         Effect.gen(function* () {
-          const result = yield* stopTurn(turn, { once: true }).pipe(
+          const result = yield* stopTurn(turn, {
+            once: true,
+            actor: `workflow-cancel:${runId}`,
+            reason: reason ?? "Its workflow run was cancelled without a reason",
+          }).pipe(
             Effect.result,
             Effect.timeoutOption(STOP_TIMEOUT),
           );
@@ -1590,7 +1594,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
             const engine = byTag.get(row.engine_tag);
             if (engine !== undefined)
               yield* isolateRegistration(row.run_id, withEngine(engine.interrupt(row.run_id)));
-            yield* stopSteps(row.run_id);
+            yield* stopSteps(row.run_id, row.detail ?? undefined);
           }),
         { discard: true, concurrency: STOP_CONCURRENCY },
       ),
@@ -1600,6 +1604,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     row: WorkflowStore.RunRow,
     reason: string | undefined,
     stopNow: boolean,
+    actor: string,
   ) {
     const runId = row.run_id;
     if (row.ended_at !== null || cancelling.has(runId)) return;
@@ -1621,14 +1626,16 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
           return true;
         }),
       );
-      if (endedNow && stopNow) yield* stopSteps(runId);
+      // Who asked is kept in the log; the run row holds only the reason.
+      if (endedNow) yield* Effect.logInfo("Workflow run cancelled", { runId, actor, reason });
+      if (endedNow && stopNow) yield* stopSteps(runId, reason);
       return endedNow;
     }).pipe(Effect.ensuring(Effect.sync(() => cancelling.delete(runId))));
     if (!cancelled || !stopNow) return;
     // What this run invoked was part of it.
     yield* Effect.forEach(
       yield* store.children(runId, "unfinished"),
-      (child) => Effect.ignore(cancel(child.run_id, reason)),
+      (child) => Effect.ignore(cancel(child.run_id, reason ?? "The run that invoked it was cancelled", `workflow:${runId}`)),
       { discard: true },
     );
     // Waited for briefly, so the caller usually hears of a run that is cleaned up. A cleanup
@@ -1637,8 +1644,8 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
     yield* Fiber.join(cleanup).pipe(Effect.timeoutOption(CANCEL_WAITS));
   });
   const cancel: Workflows["Service"]["cancel"] = Effect.fn("Workflows.cancel")(
-    function* (runId, reason) {
-      yield* cancelRun(yield* requireRun(runId), reason, true);
+    function* (runId, reason, actor) {
+      yield* cancelRun(yield* requireRun(runId), reason, true, actor ?? "workflow-control");
     },
   );
 
@@ -1680,7 +1687,7 @@ const make = Effect.fn("WorkflowEngine.make")(function* (
       yield* placesFreed;
     }),
     placesFreed,
-    cancel: (runId, reason) => cancel(runId, reason),
+    cancel: (runId, reason, actor) => cancel(runId, reason, actor),
     withdraw,
     list: Effect.fn("WorkflowEngine.list")(function* (filter) {
       if (filter.before !== undefined && !(yield* store.runExists(filter.before))) {

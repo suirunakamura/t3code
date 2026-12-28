@@ -130,14 +130,18 @@ export const layer = McpToolAccess.toLayer(WorkflowToolkit, {
           return { entries: yield* workflows.stored(key).pipe(Effect.mapError(refused)) };
         }
         const runId = yield* required(input.runId, "runId");
-        yield* (
-          input.action === "resume"
-            ? workflows.resume(runId)
-            : workflows.cancel(
-                runId,
-                input.reason ?? "cancelled by an agent tool call, no reason given",
-              )
-        ).pipe(Effect.mapError(refused));
+        if (input.action === "resume") {
+          yield* workflows.resume(runId).pipe(Effect.mapError(refused));
+        } else {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          yield* workflows
+            .cancel(
+              runId,
+              input.reason ?? "Cancelled without a reason",
+              scope.thread?.threadId ?? scope.client?.label ?? "mcp",
+            )
+            .pipe(Effect.mapError(refused));
+        }
         return yield* workflows.get(runId).pipe(Effect.mapError(refused));
       }),
     ),

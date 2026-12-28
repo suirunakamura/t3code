@@ -946,7 +946,11 @@ export const OrchestrationV2RunOutput = Schema.Struct({
 });
 export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 
+/** Provenance recorded by the stop producer, independent of provider error items. */
+const StopCause = Schema.Struct({ actor: Schema.String, reason: Schema.String });
+
 export const OrchestrationV2Run = Schema.Struct({
+  stopCause: Schema.optionalKey(StopCause),
   id: RunId,
   threadId: ThreadId,
   ordinal: PositiveInt,
@@ -2334,6 +2338,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
     Schema.Struct({
       ...base,
       type: Schema.Literal("run_interrupt_request"),
+      stopCause: Schema.optionalKey(StopCause),
       message: Schema.String,
       /** Set when the provider did not confirm the stop in time; clients then offer Force stop. */
       unresponsiveAt: Schema.optionalKey(timestamp),
@@ -3548,6 +3553,7 @@ export type OrchestrationV2DomainEventJson = typeof OrchestrationV2DomainEventJs
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
+    stopActor: Schema.optionalKey(Schema.String),
     commandId: CommandId,
     threadId: ThreadId,
     reason: Schema.optional(Schema.String),
@@ -3964,6 +3970,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("run.interrupt"),
+    stopActor: Schema.optionalKey(Schema.String),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
@@ -3999,6 +4006,8 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("queued-run.cancel"),
+    stopActor: Schema.optionalKey(Schema.String),
+    reason: Schema.optional(Schema.String),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
@@ -4333,6 +4342,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.background-work.settle"),
+    stopActor: Schema.optionalKey(Schema.String),
     commandId: CommandId,
     threadId: ThreadId,
     providerThreadId: ProviderThreadId,

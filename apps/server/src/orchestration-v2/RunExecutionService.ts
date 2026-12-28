@@ -755,6 +755,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
     OrchestrationV2ProviderThread | undefined,
     ProviderAdapter.ProviderAdapterError
   >;
+  readonly onFirstOutput?: ((at?: number) => void) | undefined;
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy;
@@ -1346,6 +1347,8 @@ export const layer: Layer.Layer<
           ),
         );
         if (responseStreamingMode === null) {
+          // No event consumer will start, so close the slow-start record here.
+          input.onFirstOutput?.();
           return;
         }
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
@@ -2164,6 +2167,7 @@ export const layer: Layer.Layer<
           }
           yield* scheduleIdleFlush;
         });
+        let firstOutputSeen = false;
         const ingestEvent = Effect.fnUntraced(function* ({
           event,
           accepted,
@@ -2173,6 +2177,20 @@ export const layer: Layer.Layer<
         }) {
           if (!accepted) return;
           const now = DateTime.toEpochMillis(yield* DateTime.now);
+          if (
+            !firstOutputSeen &&
+            ((event.type === "message.updated" &&
+              event.message.role === "assistant" &&
+              event.message.runId === input.run.id &&
+              event.message.text.length > 0) ||
+              (event.type === "turn_item.updated" &&
+                event.turnItem.type === "assistant_message" &&
+                event.turnItem.runId === input.run.id &&
+                event.turnItem.text.length > 0))
+          ) {
+            firstOutputSeen = true;
+            input.onFirstOutput?.(now);
+          }
           if (event.type === "turn.terminal") {
             yield* Ref.set(terminalEvent, event);
             const pending = usage.finish();
@@ -2661,6 +2679,13 @@ export const layer: Layer.Layer<
             ),
             Effect.ensuring(endPreviewActivity),
             Effect.ensuring(eventSubscription.close),
+            // However the run ended (terminal event, failed start or ingestion), report once
+            // that no output will come.
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (!firstOutputSeen) input.onFirstOutput?.();
+              }),
+            ),
           );
 
         // A provider turn is a sign that the session is still alive. Keep
