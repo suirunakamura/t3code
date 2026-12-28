@@ -87,8 +87,11 @@ import {
   buildReviewerRequest,
   decodeCommitFilesJson,
   pullRequestChecksFromContexts,
+  decodeWorkflowRuns,
   decodeWorkflowRunsJson,
-  decodeUnfinishedWorkflowRunsJson,
+  toUnfinishedWorkflowRuns,
+  toWorkflowRunApproval,
+  type RawWorkflowRunPage,
   type GitHubPullRequestCore,
   type GitHubPullRequestFileStat,
   type GitHubPullRequestWatchFingerprint,
@@ -572,6 +575,15 @@ export interface GitHubPullRequestFileStats {
   readonly files: ReadonlyArray<GitHubPullRequestFileStat>;
   readonly truncated: boolean;
 }
+
+const SharedWorkflowRunPage = Context.Reference<{
+  snapshot?: { readonly headSha: string; readonly page: RawWorkflowRunPage };
+} | null>("@t3tools/source-control-github/server/GitHubPullRequestApi/SharedWorkflowRunPage", {
+  defaultValue: () => null,
+});
+
+export const withSharedWorkflowRunPage = <A, E, R>(read: Effect.Effect<A, E, R>) =>
+  Effect.suspend(() => read.pipe(Effect.provideService(SharedWorkflowRunPage, {})));
 
 export class GitHubPullRequestApi extends Context.Service<
   GitHubPullRequestApi,
@@ -1959,24 +1971,46 @@ export const make = Effect.gen(function* () {
     }) {
       const known = yield* KnownWorkflowRuns;
       if (known !== null && known.headSha === input.headSha) {
-        return known.runs.flatMap((run) =>
-          // Maintainer-gated runs can report completed/action_required.
-          (run.conclusion === "action_required" || run.status === "action_required") &&
-          run.head_branch === input.headBranch
-            ? [
-                {
-                  pullRequestNumbers: run.pull_requests?.map((pr) => pr.number) ?? [],
-                  id: run.id,
-                  name: run.name?.trim() || `Workflow run ${run.id}`,
-                  url: run.html_url?.trim() || null,
-                },
-              ]
-            : [],
+        return (
+          known.runs
+            // Maintainer-gated runs can report completed/action_required.
+            .filter(
+              (run) =>
+                (run.conclusion === "action_required" || run.status === "action_required") &&
+                run.head_branch === input.headBranch,
+            )
+            .map(toWorkflowRunApproval)
         );
+      }
+      const shared = yield* SharedWorkflowRunPage;
+      const snapshot = shared?.snapshot;
+      const page = snapshot?.headSha === input.headSha ? snapshot.page : undefined;
+      // A full first page can omit older approvals. The filtered query also covers hosts
+      // that omit the event or head branch needed to match a candidate locally.
+      if (
+        page !== undefined &&
+        (page.total_count === undefined
+          ? page.workflow_runs.length < 100
+          : page.total_count === page.workflow_runs.length)
+      ) {
+        const candidates = page.workflow_runs.filter(
+          (run) => run.conclusion === "action_required" || run.status === "action_required",
+        );
+        if (
+          candidates.every(
+            (run) => run.event != null && (run.event !== "pull_request" || run.head_branch != null),
+          )
+        ) {
+          return candidates
+            .filter((run) => run.event === "pull_request" && run.head_branch === input.headBranch)
+            .map(toWorkflowRunApproval);
+        }
       }
       const { owner, name } = parseRepositorySelector(input.repository);
       const runs: GitHubWorkflowRunApproval[] = [];
       for (let page = 1; runs.length <= workflowApprovalLimit; page++) {
+        // Not revalidated: pinning a credential would stop the fallback from an App that
+        // cannot reach this repository to the personal sign-in.
         const read: GitHubWorkflowRunPage = yield* restRead({
           cwd: input.cwd,
           host: input.host,
@@ -2464,16 +2498,19 @@ export const make = Effect.gen(function* () {
     ),
     listWorkflowRunsRequiringApproval,
     listUnfinishedWorkflowRuns: Effect.fn("GitHubPullRequestApi.listUnfinishedWorkflowRuns")(
-      function (input) {
+      function* (input) {
         const { owner, name } = parseRepositorySelector(input.repository);
         // Read with every pull request detail, so revalidate it.
-        return revalidatedRestRead({
+        const page = yield* revalidatedRestRead({
           cwd: input.cwd,
           host: input.host,
           operation: "listUnfinishedWorkflowRuns",
           path: `repos/${owner}/${name}/actions/runs?head_sha=${encodeURIComponent(input.headSha)}&per_page=100`,
-          decode: decodeUnfinishedWorkflowRunsJson,
+          decode: decodeWorkflowRuns,
         });
+        const shared = yield* SharedWorkflowRunPage;
+        if (shared !== null) shared.snapshot = { headSha: input.headSha, page };
+        return toUnfinishedWorkflowRuns(page);
       },
     ),
 

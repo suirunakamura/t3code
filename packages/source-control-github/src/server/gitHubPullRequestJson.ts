@@ -233,6 +233,7 @@ export function toReactions(
 }
 
 const RawWorkflowRunsSchema = Schema.Struct({
+  total_count: Schema.optional(Schema.Int),
   workflow_runs: Schema.Array(
     Schema.Struct({
       id: Schema.Int,
@@ -240,6 +241,9 @@ const RawWorkflowRunsSchema = Schema.Struct({
       name: Schema.optional(Schema.NullOr(Schema.String)),
       html_url: Schema.optional(Schema.NullOr(Schema.String)),
       status: Schema.optional(Schema.NullOr(Schema.String)),
+      conclusion: Schema.optional(Schema.NullOr(Schema.String)),
+      event: Schema.optional(Schema.NullOr(Schema.String)),
+      head_branch: Schema.optional(Schema.NullOr(Schema.String)),
     }),
   ),
 });
@@ -893,7 +897,7 @@ function toDetail(raw: DetailFields): GitHubPullRequestDetail {
 }
 
 const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
-const decodeWorkflowRuns = decodeJsonResult(RawWorkflowRunsSchema);
+export const decodeWorkflowRuns = decodeJsonResult(RawWorkflowRunsSchema);
 const decodeFileEntry = Schema.decodeUnknownExit(RawPullRequestFileSchema);
 const decodeRow = Schema.decodeUnknownExit(PullRequestRow);
 const decodeRowStack = Schema.decodeUnknownExit(PullRequestRowStack);
@@ -1252,18 +1256,24 @@ export interface GitHubWorkflowRunPage {
   readonly rawCount: number;
 }
 
+export type RawWorkflowRunPage = typeof RawWorkflowRunsSchema.Type;
+
+export const toWorkflowRunApproval = (
+  run: RawWorkflowRunPage["workflow_runs"][number],
+): GitHubWorkflowRunApproval => ({
+  pullRequestNumbers: run.pull_requests?.map((pr) => pr.number) ?? [],
+  id: run.id,
+  name: trimmed(run.name) ?? `Workflow run ${run.id}`,
+  url: trimmed(run.html_url),
+});
+
 export function decodeWorkflowRunsJson(
   raw: string,
 ): Result.Result<GitHubWorkflowRunPage, DecodeFailure> {
   const decoded = decodeWorkflowRuns(raw);
   if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
   return Result.succeed({
-    runs: decoded.success.workflow_runs.map((run) => ({
-      pullRequestNumbers: run.pull_requests?.map((pr) => pr.number) ?? [],
-      id: run.id,
-      name: trimmed(run.name) ?? `Workflow run ${run.id}`,
-      url: trimmed(run.html_url),
-    })),
+    runs: decoded.success.workflow_runs.map(toWorkflowRunApproval),
     rawCount: decoded.success.workflow_runs.length,
   });
 }
@@ -1278,21 +1288,12 @@ const UNFINISHED_WORKFLOW_RUN_STATUSES = new Set([
 ]);
 
 /** Workflow runs GitHub has not finished, which may have no check runs on the head yet. */
-export function decodeUnfinishedWorkflowRunsJson(
-  raw: string,
-): Result.Result<ReadonlyArray<GitHubWorkflowRunApproval>, DecodeFailure> {
-  const decoded = decodeWorkflowRuns(raw);
-  if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
-  return Result.succeed(
-    decoded.success.workflow_runs
-      .filter((run) => UNFINISHED_WORKFLOW_RUN_STATUSES.has(run.status ?? ""))
-      .map((run) => ({
-        pullRequestNumbers: run.pull_requests?.map((pr) => pr.number) ?? [],
-        id: run.id,
-        name: trimmed(run.name) ?? `Workflow run ${run.id}`,
-        url: trimmed(run.html_url),
-      })),
-  );
+export function toUnfinishedWorkflowRuns(
+  page: RawWorkflowRunPage,
+): ReadonlyArray<GitHubWorkflowRunApproval> {
+  return page.workflow_runs
+    .filter((run) => UNFINISHED_WORKFLOW_RUN_STATUSES.has(run.status ?? ""))
+    .map(toWorkflowRunApproval);
 }
 
 export function toPullRequestHeads(result: PullRequestHeads.Result): {
