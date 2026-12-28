@@ -3589,6 +3589,7 @@ export const layer: Layer.Layer<
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
         onFirstOutput: stages.firstOutput,
+        onStartStage: stages.mark,
       });
     });
 
@@ -3732,9 +3733,11 @@ export const layer: Layer.Layer<
             // Run execution owns finalization after the running write. A later
             // failure must not settle a replacement attempt committed by steering.
             yield* providerTurn.pipe(
-              Effect.ensuring(Effect.sync(() => {
-                activeRunExecutions -= 1;
-              })),
+              Effect.ensuring(
+                Effect.sync(() => {
+                  activeRunExecutions -= 1;
+                }),
+              ),
               Effect.catchCauseIf(
                 (cause) => !Cause.hasInterruptsOnly(cause),
                 (cause) => {
@@ -3752,9 +3755,11 @@ export const layer: Layer.Layer<
           Effect.scoped,
           // Once handed off, the run goes on after this returns; its output, end or the
           // deadline writes the row.
-          Effect.ensuring(Effect.sync(() => {
-            if (startupEndedAt === undefined) recordStages(undefined, "start_not_handed_off");
-          })),
+          Effect.ensuring(
+            Effect.sync(() => {
+              if (startupEndedAt === undefined) recordStages(undefined, "start_not_handed_off");
+            }),
+          ),
           Effect.catchCauseIf(
             (cause) => !Cause.hasInterruptsOnly(cause),
             (cause) =>

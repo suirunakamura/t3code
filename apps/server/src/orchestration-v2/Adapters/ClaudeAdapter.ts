@@ -1921,6 +1921,7 @@ export const makeClaudeQueryRunner = (
       const spawnClaudeCodeProcess = (spawnOptions: ClaudeSpawnOptions) => {
         const child = spawnProcess(spawnOptions);
         spawnedProcess = child;
+        input.onSpawn?.();
         // A spawn that fails emits only "error".
         const releaseAgent = portDiscovery.trackAgent();
         child.once("exit", releaseAgent);
@@ -15614,6 +15615,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   options: queryOptions,
                   ...(turnInput.resume ? { resume: true } : {}),
                   onStartupPhase: (phase) => reportStartupPhase(phase ?? openPhase),
+                  onSpawn: () => turnInput.onStartStage?.("cliSpawned"),
                 })
                 .pipe(
                   Effect.map((querySession) => ({ program, querySession })),
@@ -15743,6 +15745,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                     !context.receivedInit
                   ) {
                     firstInit = true;
+                    turnInput.onStartStage?.("cliInit");
                     context.openedPermissionMode =
                       message.permissionMode ?? context.openedPermissionMode;
                     context.receivedInit = true;

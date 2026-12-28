@@ -646,6 +646,12 @@ export interface ProviderAdapterEnsureThreadInput {
 
 export interface ProviderAdapterTurnInput {
   readonly agentFeedback?: AgentFeedbackMode;
+  /**
+   * Marks a start stage for the slow-start record, where the adapter can see it: `cliSpawned`
+   * when this turn launches a CLI process and `cliInit` at that process's first reply. A turn
+   * that reuses a running process marks neither.
+   */
+  readonly onStartStage?: (stage: "cliSpawned" | "cliInit") => void;
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: ThreadId;
   readonly runId: RunId;

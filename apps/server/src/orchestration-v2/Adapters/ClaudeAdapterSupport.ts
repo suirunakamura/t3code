@@ -184,6 +184,8 @@ export interface ClaudeAgentSdkQueryOpenInput {
   readonly providerSessionId: OrchestrationV2ProviderSession["id"];
   /** Reports the step the CLI is on before the turn can start, such as `mcp`; `undefined` ends it. */
   readonly onStartupPhase?: (phase: string | undefined) => Effect.Effect<void>;
+  /** Called when the SDK has launched the CLI process. */
+  readonly onSpawn?: () => void;
 }
 
 export interface ClaudeAgentSdkQuerySession {
