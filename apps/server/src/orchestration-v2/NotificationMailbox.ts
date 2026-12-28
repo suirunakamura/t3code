@@ -60,6 +60,13 @@ export function withMessageReferences<Message extends PromptMessage>(
   return text.length < message.text.length ? { ...message, text } : message;
 }
 
+export function queuedMessagePromptPart(message: OrchestrationV2ConversationMessage): string {
+  if (message.notification !== undefined) {
+    return `[T3 Code system notification: ${JSON.stringify(message.notification.summary)}]\n\n${message.text}`;
+  }
+  return withMessageSenderNote(message, message.text);
+}
+
 export function isBufferedProviderNotification(
   message: Pick<
     OrchestrationV2ConversationMessage,

@@ -13,6 +13,7 @@ import {
   latestProviderTurnForAttempt,
   type CheckpointId,
   type MessageId,
+  type OrchestrationV2ConversationMessage,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
@@ -1835,7 +1836,26 @@ export const layer: Layer.Layer<
         !projection.attempts.some(
           (candidate) => candidate.runId === followUp.id && candidate.reason === "steering_restart",
         );
-      const promptMessage = withMessageReferences(providerMessage, session, opensThread);
+      const batchIds = providerMessage.batchedQueueMessageIds ?? [];
+      const batchById =
+        batchIds.length === 0
+          ? undefined
+          : yield* projectionStore.getMessagesById(input.threadId, batchIds);
+      const queuedBatch: Array<OrchestrationV2ConversationMessage> = [];
+      for (const id of batchIds) {
+        const part = batchById?.get(id);
+        if (part === undefined || part.runId !== providerMessage.runId) {
+          return yield* new ProviderTurnStartError({
+            runId,
+            cause: `Queued batch for message ${providerMessage.id} is missing message ${id}.`,
+          });
+        }
+        queuedBatch.push(part);
+      }
+      const promptMessage =
+        queuedBatch.length === 0
+          ? withMessageReferences(providerMessage, session, opensThread)
+          : providerMessage;
       // Keep the item ID in the handoff so the next turn knows the retry delivered it.
       const historyWithPromptReference = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>
         promptMessage.text === providerMessage.text
@@ -1849,6 +1869,7 @@ export const layer: Layer.Layer<
         attempt,
         attempts: projection.attempts,
         providerMessage: promptMessage,
+        queuedBatch,
         manualResume,
         session,
       }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));

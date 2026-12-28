@@ -192,6 +192,7 @@ import {
 import {
   isBufferedProviderNotification,
   isUndeliveredMailboxSteer,
+  queuedMessagePromptPart,
 } from "./NotificationMailbox.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import {
@@ -1247,6 +1248,90 @@ function queuedRunModelSelection(
   return followsCurrentConversation(message)
     ? projection.thread.modelSelection
     : run.modelSelection;
+}
+
+const MAX_QUEUED_BATCH_MESSAGES = 24;
+const MAX_QUEUED_BATCH_CHARS = 32_000;
+
+function canBatchQueuedMessage(
+  run: OrchestrationV2Run,
+  message: OrchestrationV2ConversationMessage | undefined,
+): message is OrchestrationV2ConversationMessage {
+  return (
+    message !== undefined &&
+    message.createdBy === "agent" &&
+    ((message.creationSource === "mcp" &&
+      run.explicitQueue === true &&
+      message.notification === undefined &&
+      (message.senderThreadId !== undefined || message.linkedSender !== undefined) &&
+      queuedMessagePromptPart(message) !== message.text) ||
+      (message.creationSource === "server" &&
+        message.notification?.source.kind === "system" &&
+        message.notification.sourceRunId === undefined)) &&
+    message.followsThreadSelection === true &&
+    message.batchedQueueMessageIds === undefined &&
+    message.scheduledTaskId === undefined &&
+    message.delegatedCompletion === undefined &&
+    message.idleCompaction === undefined &&
+    message.workflowScript !== true &&
+    message.context === undefined &&
+    message.attachments.length === 0 &&
+    !/^[/$:]/u.test(message.text.trimStart()) &&
+    run.queueHeld !== true &&
+    run.steerWhenReadyRunId === undefined &&
+    run.freshContext !== true &&
+    run.outputSchema === undefined &&
+    run.output === undefined &&
+    run.sourcePlanRef === undefined &&
+    run.workspacePreparation === undefined &&
+    run.delegatedTaskId === undefined &&
+    run.delegatedCompletion === undefined &&
+    run.restartContinuationOfRunId === undefined &&
+    run.manualContinuationOfRunId === undefined &&
+    run.usageLimitContinuationOfRunId === undefined
+  );
+}
+
+function queuedMessageBatch(
+  projection: Pick<
+    OrchestrationV2ThreadProjection,
+    "runs" | "messages" | "nodes" | "attempts" | "turnItems"
+  >,
+  head: OrchestrationV2Run,
+  headMessage: OrchestrationV2ConversationMessage,
+) {
+  const batch: Array<{ run: OrchestrationV2Run; message: OrchestrationV2ConversationMessage }> = [];
+  if (!canBatchQueuedMessage(head, headMessage)) return batch;
+
+  const ordered = queuedRunsInDeliveryOrder(projection);
+  const headIndex = ordered.findIndex((run) => run.id === head.id);
+  if (headIndex === -1) return batch;
+
+  const messages = new Map(projection.messages.map((message) => [message.id, message]));
+  const nodes = new Map(projection.nodes.map((node) => [node.id, node]));
+  const attempts = new Map(projection.attempts.map((attempt) => [attempt.id, attempt]));
+  const existingItems = new Set(projection.turnItems.map((item) => item.runId));
+  let chars = queuedMessagePromptPart(headMessage).length;
+  // The first ineligible entry is a barrier, even when the queue can otherwise pass a held run.
+  for (const run of ordered.slice(headIndex + 1, headIndex + MAX_QUEUED_BATCH_MESSAGES)) {
+    const message = messages.get(run.userMessageId);
+    if (
+      !canBatchQueuedMessage(run, message) ||
+      message.creationSource !== headMessage.creationSource ||
+      run.providerThreadId !== head.providerThreadId ||
+      run.rootNodeId === null ||
+      nodes.get(run.rootNodeId)?.status !== "pending" ||
+      run.activeAttemptId === null ||
+      attempts.get(run.activeAttemptId)?.status !== "pending" ||
+      existingItems.has(run.id)
+    ) {
+      break;
+    }
+    chars += 2 + queuedMessagePromptPart(message).length;
+    if (chars > MAX_QUEUED_BATCH_CHARS) break;
+    batch.push({ run, message });
+  }
+  return batch;
 }
 
 /** The selection the thread will be on once every queued run has started. */
@@ -3522,38 +3607,43 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           queueDelivery,
         ),
       };
-      const userTurnItem: OrchestrationV2TurnItem = {
-        ...(legacyQueuedTurnItem ?? {
-          id: idAllocator.derive.userTurnItem({ messageId: queuedMessage.id }),
+      const batchedMessages =
+        queueDelivery === "automatic-queue" &&
+        options?.userStarted !== true &&
+        options?.queuedRunId === undefined &&
+        switchPlan === null &&
+        activeHandoff === null &&
+        legacyQueuedTurnItem === undefined
+          ? queuedMessageBatch(projection, storedQueuedRun, queuedMessage)
+          : [];
+      const makeUserTurnItem = (
+        message: OrchestrationV2ConversationMessage,
+        inputOrdinal: number,
+        existing?: typeof legacyQueuedTurnItem,
+      ): OrchestrationV2TurnItem => ({
+        ...(existing ?? {
+          id: idAllocator.derive.userTurnItem({ messageId: message.id }),
           threadId,
           runId: queuedRun.id,
           nodeId: rootNodeId,
-          providerThreadId: queuedProviderThread.id,
           providerTurnId: null,
           nativeItemRef: null,
           parentItemId: null,
-          ordinal: ordinal * 100,
-          status: "completed",
+          ordinal: inputOrdinal,
           title: null,
           type: "user_message",
-          messageId: queuedMessage.id,
-          text: queuedMessage.text,
-          attachments: queuedMessage.attachments,
-          ...(queuedMessage.context ? { context: queuedMessage.context } : {}),
-          createdBy: queuedMessage.createdBy,
-          creationSource: queuedMessage.creationSource,
-          ...(queuedMessage.scheduledTaskId === undefined
+          messageId: message.id,
+          text: message.text,
+          attachments: message.attachments,
+          ...(message.context ? { context: message.context } : {}),
+          createdBy: message.createdBy,
+          creationSource: message.creationSource,
+          ...(message.scheduledTaskId === undefined
             ? {}
-            : { scheduledTaskId: queuedMessage.scheduledTaskId }),
-          ...(queuedMessage.senderThreadId === undefined
-            ? {}
-            : { senderThreadId: queuedMessage.senderThreadId }),
-          ...(queuedMessage.linkedSender === undefined
-            ? {}
-            : { linkedSender: queuedMessage.linkedSender }),
-          ...(queuedMessage.idleCompaction === undefined
-            ? {}
-            : { idleCompaction: queuedMessage.idleCompaction }),
+            : { scheduledTaskId: message.scheduledTaskId }),
+          ...(message.senderThreadId === undefined ? {} : { senderThreadId: message.senderThreadId }),
+          ...(message.linkedSender === undefined ? {} : { linkedSender: message.linkedSender }),
+          ...(message.idleCompaction === undefined ? {} : { idleCompaction: message.idleCompaction }),
         }),
         ...(freshContext ? { freshContext: true } : {}),
         providerThreadId: queuedProviderThread.id,
@@ -3562,8 +3652,58 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         startedAt: now,
         completedAt: now,
         updatedAt: now,
+      });
+      const firstInputOrdinal = ordinal * 100 - batchedMessages.length;
+      const userTurnItem = {
+        ...makeUserTurnItem(queuedMessage, firstInputOrdinal, legacyQueuedTurnItem),
         ...(activeHandoff === null ? modelSwitchSince(projection, queuedRun.modelSelection) : {}),
       };
+      const batchedMessageEvents: Array<Omit<OrchestrationV2DomainEvent, "id">> =
+        batchedMessages.length === 0
+          ? []
+          : [
+              {
+                type: "message.updated",
+                threadId,
+                runId: queuedRun.id,
+                nodeId: rootNodeId,
+                providerInstanceId: queuedRun.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  ...queuedMessage,
+                  batchedQueueMessageIds: batchedMessages.map(({ message }) => message.id),
+                  updatedAt: now,
+                },
+              },
+              ...batchedMessages.flatMap(({ run, message }, index) => [
+                ...queuedRunCancellationEvents(projection, run, now, {
+                  actor: "queue",
+                  reason: `Message bundled into queued run ${queuedRun.id}`,
+                }),
+                {
+                  type: "message.updated" as const,
+                  threadId,
+                  runId: queuedRun.id,
+                  nodeId: rootNodeId,
+                  providerInstanceId: queuedRun.providerInstanceId,
+                  occurredAt: now,
+                  payload: { ...message, runId: queuedRun.id, nodeId: rootNodeId, updatedAt: now },
+                },
+                {
+                  type: "turn-item.updated" as const,
+                  threadId,
+                  runId: queuedRun.id,
+                  nodeId: rootNodeId,
+                  providerInstanceId: queuedRun.providerInstanceId,
+                  occurredAt: now,
+                  payload: notificationTurnItem(
+                    makeUserTurnItem(message, firstInputOrdinal + index + 1),
+                    message,
+                    [],
+                  ),
+                },
+              ]),
+            ];
       const handoffTurnItem: OrchestrationV2TurnItem | null =
         activeHandoff === null
           ? null
@@ -3793,6 +3933,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               yield* notificationTasks(threadId, queuedMessage, projection.subagents),
             ),
           },
+          ...batchedMessageEvents,
           {
             type: "run.updated",
             threadId,

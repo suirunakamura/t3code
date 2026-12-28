@@ -8,7 +8,7 @@ import { projectComposerContextForProvider } from "@t3tools/shared/composerConte
 import * as Effect from "effect/Effect";
 
 import { isSlashCommandMessage } from "./ContextHandoffDelivery.ts";
-import { withMessageReferences } from "./NotificationMailbox.ts";
+import { queuedMessagePromptPart, withMessageReferences } from "./NotificationMailbox.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { isProviderCommand } from "./runOutput.ts";
 
@@ -17,6 +17,7 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
     readonly attempt: OrchestrationV2RunAttempt;
     readonly attempts: ReadonlyArray<OrchestrationV2RunAttempt>;
     readonly providerMessage: OrchestrationV2ConversationMessage;
+    readonly queuedBatch?: ReadonlyArray<OrchestrationV2ConversationMessage>;
     readonly manualResume: boolean;
     readonly session: ProviderAdapterSessionRuntime;
   }) {
@@ -56,6 +57,13 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
     const promptMessages = [...carriedSteers, providerMessage];
     const promptText = promptMessages
       .map((part, index) => {
+        if (
+          part === providerMessage &&
+          input.queuedBatch !== undefined &&
+          input.queuedBatch.length > 0
+        ) {
+          return [providerMessage, ...input.queuedBatch].map(queuedMessagePromptPart).join("\n\n");
+        }
         const text = withMessageSenderNote(
           part,
           projectComposerContextForProvider({
