@@ -169,6 +169,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
         yield* persist("injected");
         return {
           remainingBudget,
+          summaryDelivered: pending.some((handoff) => handoff.strategy === "full_thread_summary"),
           context: "",
           delivered: Effect.void,
           unsent: Effect.void,
@@ -185,6 +186,7 @@ export const deliverContextHandoffs = Effect.fn("orchestrationV2.deliverContextH
     }
     return {
       remainingBudget,
+      summaryDelivered: pending.some((handoff) => handoff.strategy === "full_thread_summary"),
       context: renderHistory(selected.messages, selected.context),
       delivered: persist("inline"),
       unsent: Effect.forEach(pending, input.persist, { discard: true }),

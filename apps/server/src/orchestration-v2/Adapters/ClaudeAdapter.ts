@@ -1,3 +1,4 @@
+import { restoreActiveBackbone } from "../threadBackbone.ts";
 import * as Layer from "effect/Layer";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
@@ -2737,6 +2738,7 @@ export function makeClaudeQueryOptions(input: {
   readonly canUseTool?: CanUseTool;
   readonly onUserDialog?: ClaudeQueryOptions["onUserDialog"];
   readonly onElicitation?: ClaudeQueryOptions["onElicitation"];
+  readonly onCompact?: HookCallback;
   readonly onStop?: HookCallback;
   readonly supportedDialogKinds?: ClaudeQueryOptions["supportedDialogKinds"];
   readonly allowDangerouslySkipPermissions?: boolean;
@@ -2917,7 +2919,10 @@ export function makeClaudeQueryOptions(input: {
         ...launchAppendSystemPrompt,
       ].join("\n\n"),
     },
-    ...(deviceInstructions || browserInstructions || input.onStop !== undefined
+    ...(deviceInstructions ||
+    browserInstructions ||
+    input.onCompact !== undefined ||
+    input.onStop !== undefined
       ? {
           hooks: {
             ...(deviceInstructions || browserInstructions
@@ -2938,6 +2943,9 @@ export function makeClaudeQueryOptions(input: {
                   ],
                 }
               : {}),
+            ...(input.onCompact === undefined
+              ? {}
+              : { SessionStart: [{ matcher: "compact", hooks: [input.onCompact] }] }),
             ...(input.onStop === undefined ? {} : { Stop: [{ hooks: [input.onStop] }] }),
           },
         }
@@ -15585,6 +15593,42 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             canUseTool,
             onUserDialog,
             onElicitation,
+            onCompact: (hook) =>
+              runPromise(
+                Effect.gen(function* () {
+                  if (hook.hook_event_name !== "SessionStart" || hook.source !== "compact")
+                    return {};
+                  // Queries outlive turns. Only restore the active run in this SDK session.
+                  const current = yield* Ref.get(activeTurn);
+                  if (
+                    current === null ||
+                    current.nativeThreadId !== hook.session_id ||
+                    isCompactionCommandMessage({ role: "user", ...current.input.message })
+                  )
+                    return {};
+                  let additionalContext = "";
+                  yield* restoreActiveBackbone(
+                    {
+                      fileSystem,
+                      path,
+                      threadId: current.input.threadId,
+                      runId: current.input.runId,
+                    },
+                    (text) =>
+                      Effect.sync(() => {
+                        additionalContext = text;
+                      }),
+                  );
+                  return additionalContext
+                    ? {
+                        hookSpecificOutput: {
+                          hookEventName: "SessionStart" as const,
+                          additionalContext,
+                        },
+                      }
+                    : {};
+                }),
+              ),
             onStop,
             supportedDialogKinds: ["resume_return"],
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),

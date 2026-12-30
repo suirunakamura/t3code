@@ -102,6 +102,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
 import { readPromptLayers } from "./promptLayers.ts";
 import {
+  auditBackbone,
   readThreadBackbone,
   type ThreadBackboneReason,
   threadBackboneReason,
@@ -940,6 +941,7 @@ export const layer: Layer.Layer<
           Effect.tap((outcome) =>
             Effect.sync(() => {
               committed = outcome === "switched" || outcome === "settled";
+              if (committed) pendingBackbones.set(run.threadId, "background_compaction");
             }),
           ),
           Effect.uninterruptible,
@@ -1288,6 +1290,7 @@ export const layer: Layer.Layer<
             );
         if (isEmptyCompaction || authResult?._tag === "Failure" || authResult?.success) {
           const now = yield* DateTime.now;
+          if (isEmptyCompaction) pendingBackbones.set(run.threadId, "empty_compaction");
           const failure = isEmptyCompaction
             ? makeProviderFailure({
                 class: "validation_error",
@@ -1645,6 +1648,7 @@ export const layer: Layer.Layer<
         )
       ) {
         const now = yield* DateTime.now;
+        pendingBackbones.set(run.threadId, "empty_compaction");
         yield* writeBeforeStart({
           run,
           rootNode,
@@ -2932,33 +2936,43 @@ export const layer: Layer.Layer<
       // Their trigger is kept pending: it cannot be derived again once this turn is delivered.
       const backboneForThread = Effect.fn("ProviderTurnStartService.backboneForThread")(function* (
         targetThread: OrchestrationV2ProviderThread,
+        deliveryReason?: ThreadBackboneReason,
       ) {
-        const text = yield* readThreadBackbone({
-          fileSystem,
-          path,
-          homeDir: NodeOS.homedir(),
-          threadId: projection.thread.id,
-        });
-        if (text === "") return undefined;
-        const { turnItems } = yield* projectionStore.getThreadRecords(
-          projection.thread.id,
-          ["turnItems"],
-          { turnItemTypes: ["compaction"], turnItemStatuses: ["completed"] },
-        );
         const reason =
+          pendingBackbones.get(run.threadId) ??
+          deliveryReason ??
           threadBackboneReason({
             attemptId: attempt.id,
             attempts: projection.attempts,
             providerTurns,
             providerThread: { ...targetThread, id: providerThread.id },
             sessionWasLive,
-            compactions: turnItems,
-          }) ?? pendingBackbones.get(projection.thread.id);
+            compactions: (yield* projectionStore.getThreadRecords(
+              projection.thread.id,
+              ["turnItems"],
+              { turnItemTypes: ["compaction"], turnItemStatuses: ["completed"] },
+            )).turnItems,
+          });
         if (reason === undefined) return undefined;
         if (slashCommand) {
           pendingBackbones.set(projection.thread.id, reason);
+          yield* auditBackbone({
+            fileSystem,
+            path,
+            threadId: run.threadId,
+            runId: run.id,
+            reason,
+            chars: 0,
+            skippedReason: "provider_command",
+          });
           return undefined;
         }
+        const text = yield* readThreadBackbone({
+          fileSystem,
+          path,
+          homeDir: NodeOS.homedir(),
+          threadId: projection.thread.id,
+        });
         return { text, reason };
       });
       const loadedBackbone = yield* backboneForThread(loadedProviderThread);
@@ -2985,7 +2999,7 @@ export const layer: Layer.Layer<
         retryHandoff.attachments.length > 0 ||
         sideChatHandoffForThread(loadedProviderThread) !== undefined ||
         turnContext !== "" ||
-        loadedBackbone !== undefined ||
+        Boolean(loadedBackbone?.text) ||
         noteContinuation;
       // Pending context turns the resume into a prompted turn, which needs no native resume.
       if (
@@ -3270,10 +3284,12 @@ export const layer: Layer.Layer<
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
+          const compactOnly =
+            compact && isCompactionCommandMessage({ role: "user", ...turnInput.message });
           const retryHandoffIds = new Set(retryHandoff.handoffs.map((handoff) => handoff.id));
           const delivery = yield* deliverContextHandoffs({
             handoffs: [...effectiveHandoffs, ...retryHandoff.handoffs],
-            deferInline: compact || slashCommand,
+            deferInline: compactOnly || slashCommand,
             providerThread: targetThread,
             runId: run.id,
             budget: deliveryTarget.budget,
@@ -3294,7 +3310,7 @@ export const layer: Layer.Layer<
             stages.firstOutput?.();
             return;
           }
-          const start = compact ? session.compactThread! : session.startTurn;
+          const start = compactOnly ? session.compactThread! : session.startTurn;
           const activeSideChatHandoff = sideChatHandoffForThread(targetThread);
           const pendingSideChatHandoff =
             activeSideChatHandoff === undefined
@@ -3308,7 +3324,7 @@ export const layer: Layer.Layer<
           const redeliveredSideChatHandoff =
             activeSideChatHandoff?.delivery === undefined ? undefined : pendingSideChatHandoff;
           const deferSideChatContext =
-            activeSideChatHandoff !== undefined && (compact || slashCommand);
+            activeSideChatHandoff !== undefined && (compactOnly || slashCommand);
           // Like history, the side chat context waits for a turn that sends a prompt.
           const sideChatContext =
             activeSideChatHandoff === undefined || deferSideChatContext
@@ -3324,12 +3340,23 @@ export const layer: Layer.Layer<
             ...(pendingSideChatHandoff === undefined ? [] : [pendingSideChatHandoff]),
           ];
           // A turn recovered in a fresh native session needs the note even if the first load did not.
-          const backbone = compact ? undefined : yield* backboneForThread(targetThread);
+          const backbone =
+            compactOnly || slashCommand
+              ? undefined
+              : yield* backboneForThread(
+                  targetThread,
+                  delivery.summaryDelivered
+                    ? "handoff_compaction"
+                    : compact
+                      ? "compaction"
+                      : undefined,
+                );
           const baseContext = [delivery.context, sideChatContext, turnContext]
             .filter((part) => part !== "")
             .join("\n\n");
           const backboneFits =
             backbone !== undefined &&
+            backbone.text !== "" &&
             baseContext.length + backbone.text.length + userText.length <
               PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 1_000;
           const contextWithoutLayers = [baseContext, backboneFits ? backbone.text : ""]
@@ -3339,7 +3366,7 @@ export const layer: Layer.Layer<
             .filter((part) => part !== "")
             .join("\n\n");
           const missedAttachments =
-            compact || slashCommand
+            compactOnly || slashCommand
               ? []
               : retryHandoff.attachments.filter(
                   (missed) =>
@@ -3349,7 +3376,7 @@ export const layer: Layer.Layer<
           let context = contextWithoutLayers;
           if (promptLayers !== undefined) {
             let reason: string | null = null;
-            if (compact || slashCommand) reason = "provider_command";
+            if (compactOnly || slashCommand) reason = "provider_command";
             else if (promptLayers.text !== "") {
               const candidate = withInlineContext(
                 contextWithLayers,
@@ -3408,6 +3435,19 @@ export const layer: Layer.Layer<
                     : { inlineContextLength: text.length - userText.length }),
                 });
           yield* operation.pipe(
+            Effect.tapError(() =>
+              backbone === undefined
+                ? Effect.void
+                : auditBackbone({
+                    fileSystem,
+                    path,
+                    threadId: run.threadId,
+                    runId: run.id,
+                    reason: backbone.reason,
+                    chars: 0,
+                    skippedReason: "provider_start_failed",
+                  }),
+            ),
             // Clear pending handoff markers for refused prompts so the next turn retains the native session.
             Effect.tapError((error) =>
               refusedBeforePrompt(error) || nativeSessionLoadFailed(error)
@@ -3430,18 +3470,21 @@ export const layer: Layer.Layer<
             ),
           );
           if (backbone !== undefined) {
-            if (backboneFits) pendingBackbones.delete(projection.thread.id);
-            else pendingBackbones.set(projection.thread.id, backbone.reason);
-            yield* Effect.logInfo(
-              backboneFits ? "Thread backbone attached" : "Thread backbone skipped: input too long",
-              {
-                threadId: projection.thread.id,
-                runId: run.id,
-                driver: session.driver,
-                reason: backbone.reason,
-                chars: backbone.text.length,
-              },
-            );
+            if (backboneFits || !backbone.text) pendingBackbones.delete(run.threadId);
+            else pendingBackbones.set(run.threadId, backbone.reason);
+            yield* auditBackbone({
+              fileSystem,
+              path,
+              threadId: run.threadId,
+              runId: run.id,
+              reason: backbone.reason,
+              chars: backboneFits ? backbone.text.length : 0,
+              skippedReason: backboneFits
+                ? null
+                : !backbone.text
+                  ? "missing_empty_or_unreadable"
+                  : "provider_input_limit",
+            });
           }
           // Serialize acceptance writes against dropped-terminal restoration so neither overwrites the other.
           yield* inlineDeliveryLock.withPermits(1)(
@@ -3611,7 +3654,7 @@ export const layer: Layer.Layer<
         ),
       );
       const deliverySession =
-        carriesPendingContext || promptLayers !== undefined
+        carriesPendingContext || loadedBackbone !== undefined || promptLayers !== undefined
           ? makeDeliverySession(session, startWithHandoffs)
           : session;
       const rootRun = runExecution.startRootRun({
