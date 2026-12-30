@@ -76,17 +76,22 @@ function failClosedBlockedDeliveryText(
 ): string {
   const reason = gated.reason ?? "denied";
   const action = gated.action ?? "recovery";
-  const blockedText = text.startsWith(DELIVERY_GATE_BLOCKED_PREFIX)
+  const alreadyBlocked = text.startsWith(DELIVERY_GATE_BLOCKED_PREFIX);
+  const blockedText = alreadyBlocked
     ? text
     : `[DELIVERY_GATE_BLOCKED reason=${reason} action=${action}]\n\n${text}`;
-  const guidance = gated.repairGuidance ?? [];
+  const guidance = (gated.repairGuidance ?? [])
+    .map((entry) => entry.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
   if (guidance.length === 0) return blockedText;
 
+  const markerEnd = /\r\n?|\n/.exec(blockedText)?.index ?? blockedText.length;
+  const remainder = blockedText.slice(markerEnd);
+  const body = remainder.replace(/^(?:\r\n?|\n){1,2}/, "");
+  if (alreadyBlocked && /^Repair guidance:(?:\r\n?|\n)- /.test(body)) return blockedText;
+
   const section = `\n\nRepair guidance:\n${guidance.map((entry) => `- ${entry}`).join("\n")}`;
-  const firstLineEnd = blockedText.indexOf("\n");
-  const markerEnd = firstLineEnd === -1 ? blockedText.length : firstLineEnd;
-  if (blockedText.startsWith(section, markerEnd)) return blockedText;
-  return blockedText.slice(0, markerEnd) + section + blockedText.slice(markerEnd);
+  return `${blockedText.slice(0, markerEnd)}${section}\n\n${body}`;
 }
 
 /** Text to persist for one gate result, including a fail-closed denial prefix. */
