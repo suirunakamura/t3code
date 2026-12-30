@@ -63,15 +63,35 @@ export interface AssistantDeliveryRequest {
 
 const DELIVERY_GATE_BLOCKED_PREFIX = "[DELIVERY_GATE_BLOCKED ";
 const DELIVERY_CACHE_LIMIT = 256;
+const HUMAN_HANDBACK_GUIDANCE =
+  "When the thread continues, carry out the next authorized action you can take. Ask the user only for the specific action or decision that requires them, and explain why.";
 
 function failClosedBlockedDeliveryText(
   text: string,
-  gated: { readonly reason?: string; readonly action?: string },
+  gated: {
+    readonly reason?: string;
+    readonly action?: string;
+    readonly repairGuidance?: ReadonlyArray<string>;
+  },
 ): string {
-  if (text.startsWith(DELIVERY_GATE_BLOCKED_PREFIX)) return text;
   const reason = gated.reason ?? "denied";
   const action = gated.action ?? "recovery";
-  return `[DELIVERY_GATE_BLOCKED reason=${reason} action=${action}]\n\n${text}`;
+  const alreadyBlocked = text.startsWith(DELIVERY_GATE_BLOCKED_PREFIX);
+  const blockedText = alreadyBlocked
+    ? text
+    : `[DELIVERY_GATE_BLOCKED reason=${reason} action=${action}]\n\n${text}`;
+  const guidance = (gated.repairGuidance ?? [])
+    .map((entry) => entry.replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  if (guidance.length === 0) return blockedText;
+
+  const markerEnd = /\r\n?|\n/.exec(blockedText)?.index ?? blockedText.length;
+  const remainder = blockedText.slice(markerEnd);
+  const body = remainder.replace(/^(?:\r\n?|\n){1,2}/, "");
+  if (alreadyBlocked && /^Repair guidance:(?:\r\n?|\n)- /.test(body)) return blockedText;
+
+  const section = `\n\nRepair guidance:\n${guidance.map((entry) => `- ${entry}`).join("\n")}`;
+  return `${blockedText.slice(0, markerEnd)}${section}\n\n${body}`;
 }
 
 /** Text to persist for one gate result, including a fail-closed denial prefix. */
@@ -156,7 +176,10 @@ function resolveMaterialClaimReceipts(
 
 function stringArrayOption(value: unknown): ReadonlyArray<string> | undefined {
   if (!Array.isArray(value)) return undefined;
-  const items = value.filter((entry): entry is string => typeof entry === "string");
+  const items = value
+    .filter((entry): entry is string => typeof entry === "string")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
   return items.length > 0 ? items : undefined;
 }
 
@@ -190,9 +213,12 @@ function parseGateStdout(stdout: string): {
     const reason = typeof parsed.verdict?.reason === "string" ? parsed.verdict.reason : undefined;
     const action = typeof parsed.verdict?.action === "string" ? parsed.verdict.action : undefined;
     const requestedClaimTypes = stringArrayOption(parsed.verdict?.requested_claim_types);
+    const shapeGuidance = stringArrayOption(parsed.response_shape?.repair_guidance);
     const repairGuidance =
       stringArrayOption(parsed.verdict?.repair_guidance) ??
-      stringArrayOption(parsed.response_shape?.repair_guidance);
+      (reason === "machine_owned_choice_handback" || reason === "false_human_handback"
+        ? [HUMAN_HANDBACK_GUIDANCE, ...(shapeGuidance ?? [])]
+        : shapeGuidance);
     return {
       text: parsed.text,
       allow: parsed.verdict?.allow === true,
