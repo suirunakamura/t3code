@@ -15,6 +15,8 @@ const MAX_CORE_CHARS = 4_000;
 const MAX_COMBINED_CORE_CHARS = 12_000;
 const MAX_TOTAL_CHARS = 15_000;
 const MAX_MANIFEST_BYTES = 256_000;
+const MAX_REFERENCE_FILE_BYTES = 65_536;
+const MAX_REFERENCE_SLICE_CHARS = 3_000;
 const SEPARATOR = "\n\n";
 
 const promptFile = {
@@ -33,7 +35,14 @@ const decodeManifest = Schema.decodeUnknownEffect(
           layer: Schema.String,
           required_ref: Schema.optional(Schema.String),
           closure_ref: Schema.optional(Schema.String),
-          references: Schema.optional(Schema.Array(Schema.Struct(promptFile))),
+          references: Schema.optional(
+            Schema.Array(
+              Schema.Struct({
+                ...promptFile,
+                trigger_ranges: Schema.optional(Schema.Record(Schema.String, Schema.String)),
+              }),
+            ),
+          ),
         }),
       ),
     }),
@@ -74,6 +83,72 @@ function explicitPromptTags(text: string): ReadonlyArray<string> {
 
 const sha256 = (data: Uint8Array) => NodeCrypto.createHash("sha256").update(data).digest("hex");
 const charCount = (text: string) => [...text].length;
+
+const normalizeCore = (text: string) => text.replaceAll("\r\n", "\n").trim();
+
+type PromptLayer = {
+  id: string;
+  layer: "core" | "reference";
+  sha256: string;
+  chars: number;
+  range?: string;
+};
+
+function sliceReference(
+  text: string,
+  entryId: string,
+  referencePath: string,
+  triggerRanges: Readonly<Record<string, string>>,
+  closure: boolean,
+  remaining: number,
+) {
+  const limit = Math.min(MAX_REFERENCE_SLICE_CHARS, remaining);
+  const lines = text.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  const ranges = Object.entries(triggerRanges).flatMap(([key, title]) => {
+    if (!/^\d+,\d+$/.test(key)) return [];
+    const [start, end] = key.split(",").map(Number);
+    if (
+      start === undefined ||
+      end === undefined ||
+      start < 1 ||
+      end < start ||
+      end > lines.length
+    ) {
+      return [];
+    }
+    return [{ start, end, preferred: closure && /Closure|Stop|Handback|終結|完了/i.test(title) }];
+  });
+  ranges.sort(
+    (a, b) =>
+      Number(b.preferred) - Number(a.preferred) ||
+      (a.preferred ? b.end - a.end || b.start - a.start : a.start - b.start || a.end - b.end),
+  );
+
+  const header = `<!-- PROMPT_LAYER: reference | id=${entryId} | path=${referencePath} | lines=`;
+  const selected: Array<{ start: number; end: number; text: string; label: string }> = [];
+  let chars = charCount(`${header} -->\n`);
+  for (const { start, end, preferred } of ranges) {
+    // For a closure reference, use ordinary sections only as a fallback.
+    if (!preferred && closure && selected.length > 0) break;
+    if (selected.some((section) => start <= section.end && section.start <= end)) continue;
+    const body = lines.slice(start - 1, end).join("\n");
+    if (body.trim() === "") continue;
+    const label = `${start}-${end}`;
+    const nextChars =
+      chars + charCount(body) + label.length + (selected.length === 0 ? 0 : 1 + SEPARATOR.length);
+    if (nextChars > limit) continue;
+    selected.push({ start, end, text: body, label });
+    chars = nextChars;
+  }
+  if (selected.length === 0) return undefined;
+
+  // Read excerpts in document order, even when the later closure sections were picked first.
+  selected.sort((a, b) => a.start - b.start);
+  const range = selected.map((section) => section.label).join(",");
+  const body = selected.map((section) => section.text).join(SEPARATOR);
+  return { text: `${header}${range} -->\n${body}`, chars, range };
+}
 
 const readRegularFile = Effect.fn("promptLayers.readRegularFile")(function* (
   fileSystem: FileSystem.FileSystem,
@@ -122,12 +197,28 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
       }).pipe(Effect.as([] as ReadonlyArray<string>)),
     ),
   );
-  if (requested.length === 0) return undefined;
+  const pastedById = new Map<string, string[]>();
+  for (const source of sources) {
+    const headers = source.text.matchAll(
+      /<!--\s*PROMPT_LAYER:\s*core\s*\|\s*id=([^\s|>]+?)\s*(?:\|[^\r\n]*?)?-->/g,
+    );
+    let normalized: string | undefined;
+    for (const [, id] of headers) {
+      if (id === undefined) continue;
+      normalized ??= normalizeCore(source.text);
+      const pasted = pastedById.get(id);
+      if (pasted === undefined) pastedById.set(id, [normalized]);
+      else pasted.push(normalized);
+    }
+  }
+  const wanted = new Set([...requested, ...pastedById.keys()]);
+  if (wanted.size === 0) return undefined;
 
   const skipped: Array<{ tag: string; layer: "core" | "reference"; reason: string }> = [];
   const result = {
     requestedTags: requested.map((id) => `#${id}`),
-    layers: [] as Array<{ id: string; layer: "core" | "reference"; sha256: string; chars: number }>,
+    stalePastedTags: [] as Array<string>,
+    layers: [] as Array<PromptLayer>,
     attachedTags: [] as Array<string>,
     manifestVersion: null as string | null,
     manifestSha256: null as string | null,
@@ -137,22 +228,6 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
     text: "",
     skipped,
   };
-  const alreadyPresent = new Set(
-    Array.from(
-      sources
-        .map((source) => source.text)
-        .join("\n\n")
-        .matchAll(/<!--\s*PROMPT_LAYER:\s*core\s*\|\s*id=([^\s|>]+?)\s*(?=\||-->)/g),
-      (match) => match[1],
-    ),
-  );
-  const wanted = requested.filter((id) => {
-    if (!alreadyPresent.has(id)) return true;
-    skipped.push({ tag: `#${id}`, layer: "core", reason: "already_present" });
-    return false;
-  });
-  if (wanted.length === 0) return result;
-
   const prompts = path.join(input.homeDir, ".t3", "ops-main", "docs", "prompts");
   const manifestFile = path.join(prompts, "prompt_suite_manifest.json");
   const manifestRead = yield* Effect.result(
@@ -187,7 +262,7 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
 
   const load = Effect.fn("promptLayers.loadApprovedFile")(function* (
     entry: { readonly path: string; readonly sha256: string },
-    maxChars: number,
+    maxBytes: number,
   ) {
     if (!/^docs\/prompts\/(?:[\w-]+\/)*[\w.-]+\.md$/.test(entry.path)) {
       return { reason: "path_invalid" } as const;
@@ -196,7 +271,7 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
     const resolved = yield* fileSystem.realPath(file).pipe(Effect.option);
     if (resolved._tag === "None") return { reason: "file_unreadable" } as const;
     if (resolved.value !== file) return { reason: "path_not_canonical" } as const;
-    const read = yield* Effect.result(readRegularFile(fileSystem, file, 4 * maxChars));
+    const read = yield* Effect.result(readRegularFile(fileSystem, file, maxBytes));
     if (read._tag === "Failure") return { reason: "file_unreadable" } as const;
     const bytes = read.success;
     if (bytes === undefined) return { reason: "size_limit_or_file_type" } as const;
@@ -208,7 +283,6 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
     if (decoded._tag === "None") return { reason: "invalid_utf8" } as const;
     const chars = charCount(decoded.value);
     if (chars === 0) return { reason: "empty" } as const;
-    if (chars > maxChars) return { reason: "character_limit" } as const;
     return { text: decoded.value, chars } as const;
   });
 
@@ -227,9 +301,22 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
       skipped.push({ tag, layer: "core", reason: "no_unique_approved_core" });
       continue;
     }
-    const core = yield* load(entry, MAX_CORE_CHARS);
+    const core = yield* load(entry, 4 * MAX_CORE_CHARS);
     if ("reason" in core) {
       skipped.push({ tag, layer: "core", reason: core.reason });
+      continue;
+    }
+    const pasted = pastedById.get(id);
+    if (pasted !== undefined) {
+      const canonical = normalizeCore(core.text);
+      if (pasted.some((text) => text.includes(canonical))) {
+        skipped.push({ tag, layer: "core", reason: "already_present" });
+        continue;
+      }
+      result.stalePastedTags.push(tag);
+    }
+    if (core.chars > MAX_CORE_CHARS) {
+      skipped.push({ tag, layer: "core", reason: "character_limit" });
       continue;
     }
     const nextChars = result.coreChars + core.chars + (parts.length === 0 ? 0 : SEPARATOR.length);
@@ -245,6 +332,14 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
     if (referencePath !== undefined) references.push({ tag, entry, referencePath });
   }
 
+  if (
+    requested.length === 0 &&
+    skipped.every(({ reason }) => reason === "already_present") &&
+    result.stalePastedTags.length === 0
+  ) {
+    return undefined;
+  }
+
   result.chars = result.coreChars;
   for (const { tag, entry, referencePath } of references) {
     if (result.referenceTag !== null) {
@@ -256,20 +351,37 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
       skipped.push({ tag, layer: "reference", reason: "reference_not_in_manifest" });
       continue;
     }
-    const loaded = yield* load(reference, MAX_TOTAL_CHARS - result.chars - SEPARATOR.length);
+    const loaded = yield* load(reference, MAX_REFERENCE_FILE_BYTES);
     if ("reason" in loaded) {
       skipped.push({ tag, layer: "reference", reason: loaded.reason });
       continue;
     }
-    parts.push(loaded.text);
+    const remaining = MAX_TOTAL_CHARS - result.chars - SEPARATOR.length;
+    const selected =
+      loaded.chars <= remaining
+        ? { ...loaded, range: undefined }
+        : sliceReference(
+            loaded.text,
+            entry.id,
+            referencePath,
+            reference.trigger_ranges ?? {},
+            referencePath === entry.closure_ref,
+            remaining,
+          );
+    if (selected === undefined) {
+      skipped.push({ tag, layer: "reference", reason: "character_limit" });
+      continue;
+    }
+    parts.push(selected.text);
     result.layers.push({
       id: entry.id,
       layer: "reference",
       sha256: reference.sha256,
-      chars: loaded.chars,
+      chars: selected.chars,
+      ...(selected.range === undefined ? {} : { range: selected.range }),
     });
     result.referenceTag = tag;
-    result.chars += SEPARATOR.length + loaded.chars;
+    result.chars += SEPARATOR.length + selected.chars;
   }
   result.text = parts.join(SEPARATOR);
   return result;
