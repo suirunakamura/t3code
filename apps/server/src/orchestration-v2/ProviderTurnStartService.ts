@@ -35,6 +35,7 @@ import * as NodeOS from "node:os";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -99,6 +100,7 @@ import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
+import { readPromptLayers } from "./promptLayers.ts";
 import {
   readThreadBackbone,
   type ThreadBackboneReason,
@@ -128,6 +130,9 @@ import {
   stoppedDelegatedTasksNote,
   stoppedPullRequestWatchesNote,
 } from "./RestartBackgroundNote.ts";
+
+const encodeLayerAudit = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const encodeBudgetText = Schema.encodeSync(Schema.fromJsonString(Schema.String));
 
 export class ProviderTurnStartError extends Schema.TaggedError<ProviderTurnStartError>()(
   "ProviderTurnStartError",
@@ -1845,13 +1850,14 @@ export const layer: Layer.Layer<
                 ? { ...item, text: promptMessage.text }
                 : item,
             );
-      const { promptText, promptAttachments, carriedSteerMessageIds } = yield* restartSteerPrompt({
-        attempt,
-        attempts: projection.attempts,
-        providerMessage: promptMessage,
-        manualResume,
-        session,
-      }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
+      const { promptText, promptAttachments, carriedSteerMessageIds, carriedSteers } =
+        yield* restartSteerPrompt({
+          attempt,
+          attempts: projection.attempts,
+          providerMessage: promptMessage,
+          manualResume,
+          session,
+        }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
       const userText =
         run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)
@@ -1983,6 +1989,20 @@ export const layer: Layer.Layer<
       ]
         .filter((part) => part !== "")
         .join("\n\n");
+      const promptLayers =
+        (!manualResume || unsentResumeMessage !== undefined) &&
+        !slashCommand &&
+        !isProviderCommand(providerMessage) &&
+        !compactionMessageIds().has(run.userMessageId)
+          ? yield* readPromptLayers({
+              fileSystem,
+              path,
+              homeDir: NodeOS.homedir(),
+              message: providerMessage,
+              carriedSteers,
+            })
+          : undefined;
+      const budgetedUserText = turnContext === "" ? userText : `${turnContext}\n\n${userText}`;
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
@@ -2134,7 +2154,7 @@ export const layer: Layer.Layer<
             return handoffBudget({
               tokenCap,
               modelContextWindow,
-              userText: turnContext === "" ? userText : `${turnContext}\n\n${userText}`,
+              userText: budgetedUserText,
               attachments: promptAttachments,
               providerThread: budgetProviderThread,
               nativeContextEstimate:
@@ -3211,6 +3231,42 @@ export const layer: Layer.Layer<
         deliveredItemIds,
         retryHandoff,
       };
+      let decisionRecorded = false;
+      const auditLayers = Effect.fn("ProviderTurnStartService.auditLayers")(function* (
+        reason: string | null,
+      ) {
+        if (promptLayers === undefined) return;
+        const attached = reason === null && promptLayers.text !== "";
+        const record = {
+          timestamp: DateTime.formatIso(yield* DateTime.now),
+          threadId: projection.thread.id,
+          runId: run.id,
+          driver: session.driver,
+          attached,
+          requestedTags: promptLayers.requestedTags,
+          attachedTags: attached ? promptLayers.attachedTags : [],
+          layers: attached ? promptLayers.layers : [],
+          manifestVersion: promptLayers.manifestVersion,
+          manifestSha256: promptLayers.manifestSha256,
+          referenceTag: attached ? promptLayers.referenceTag : null,
+          coreChars: attached ? promptLayers.coreChars : 0,
+          chars: attached ? promptLayers.chars : 0,
+          skipped: promptLayers.skipped,
+          reason: attached ? null : (reason ?? promptLayers.skipped[0]?.reason ?? "no_layers"),
+        };
+        decisionRecorded = true;
+        yield* Effect.logInfo(
+          attached ? "Prompt layers attached" : "Prompt layers skipped",
+          record,
+        );
+        const log =
+          (yield* Config.String("T3_PROMPT_LAYER_INJECT_LOG").pipe(Config.withDefault(""))) ||
+          path.join(NodeOS.homedir(), ".local", "state", "t3", "prompt_layer_inject.jsonl");
+        yield* fileSystem.makeDirectory(path.dirname(log), { recursive: true });
+        yield* fileSystem.writeFileString(log, (yield* encodeLayerAudit(record)) + "\n", {
+          flag: "a",
+        });
+      }, Effect.ignoreCause());
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const { providerThread: targetThread, retryHandoff } = deliveryTarget;
@@ -3276,13 +3332,12 @@ export const layer: Layer.Layer<
             backbone !== undefined &&
             baseContext.length + backbone.text.length + userText.length <
               PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 1_000;
-          const context = [baseContext, backboneFits ? backbone.text : ""]
+          const contextWithoutLayers = [baseContext, backboneFits ? backbone.text : ""]
             .filter((part) => part !== "")
             .join("\n\n");
-          const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
-          const startInput = noteContinuation ? promptedInput : turnInput;
-          const { resume: _resume, ...contextInput } = startInput;
-          const { message: resumeMessage, resume: _resumeIntent, ...resumeInput } = startInput;
+          const contextWithLayers = [contextWithoutLayers, promptLayers?.text ?? ""]
+            .filter((part) => part !== "")
+            .join("\n\n");
           const missedAttachments =
             compact || slashCommand
               ? []
@@ -3290,6 +3345,40 @@ export const layer: Layer.Layer<
                   (missed) =>
                     !turnInput.message.attachments.some((current) => current.id === missed.id),
                 );
+          // History is selected first, including native injections with no inline text.
+          let context = contextWithoutLayers;
+          if (promptLayers !== undefined) {
+            let reason: string | null = null;
+            if (compact || slashCommand) reason = "provider_command";
+            else if (promptLayers.text !== "") {
+              const candidate = withInlineContext(
+                contextWithLayers,
+                turnInput.resume && !userText ? RESUME_PROMPT : userText,
+              );
+              if (candidate.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
+                reason = "provider_input_limit";
+              else {
+                const remaining =
+                  delivery.remainingBudget ??
+                  (yield* deliveryTarget.budget.pipe(Effect.orElseSucceed(() => 0)));
+                // The base request and selected history have already been charged.
+                const cost =
+                  Buffer.byteLength(encodeBudgetText(candidate)) -
+                  Buffer.byteLength(encodeBudgetText(budgetedUserText)) -
+                  (delivery.context === ""
+                    ? 0
+                    : Buffer.byteLength(encodeBudgetText(delivery.context)) - 2) +
+                  attachmentTokenAllowance(missedAttachments);
+                if (cost > remaining) reason = "handoff_budget";
+                else context = contextWithLayers;
+              }
+            }
+            yield* auditLayers(reason);
+          }
+          const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
+          const startInput = noteContinuation ? promptedInput : turnInput;
+          const { resume: _resume, ...contextInput } = startInput;
+          const { message: resumeMessage, resume: _resumeIntent, ...resumeInput } = startInput;
           // Like pending history, pending images need a prompt; native resume carries none.
           const prompted = context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
@@ -3521,10 +3610,11 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
-        ? makeDeliverySession(session, startWithHandoffs)
-        : session;
-      return runExecution.startRootRun({
+      const deliverySession =
+        carriesPendingContext || promptLayers !== undefined
+          ? makeDeliverySession(session, startWithHandoffs)
+          : session;
+      const rootRun = runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
         providerSessionId,
@@ -3591,6 +3681,12 @@ export const layer: Layer.Layer<
         onFirstOutput: stages.firstOutput,
         onStartStage: stages.mark,
       });
+      if (promptLayers === undefined) return rootRun;
+      return rootRun.pipe(
+        Effect.ensuring(
+          Effect.suspend(() => (decisionRecorded ? Effect.void : auditLayers("turn_not_started"))),
+        ),
+      );
     });
 
     const startWithWorkspaceLease: ProviderTurnStartServiceV2Shape["start"] = Effect.fn(
@@ -3630,7 +3726,7 @@ export const layer: Layer.Layer<
                 dbLockWaitUnavailable: "sqlite_lock_wait_not_exposed",
                 ...(firstOutputAt === undefined
                   ? { firstOutputAtUnavailable: missing }
-                  : { firstOutputAt: new Date(firstOutputAt).toISOString() }),
+                  : { firstOutputAt: DateTime.formatIso(DateTime.makeUnsafe(firstOutputAt)) }),
               },
               startupEndedAt ?? clock.currentTimeMillisUnsafe(),
               process.env,
