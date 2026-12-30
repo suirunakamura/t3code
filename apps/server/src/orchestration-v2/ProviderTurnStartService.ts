@@ -99,6 +99,7 @@ import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
+import { readPromptLayers } from "./promptLayers.ts";
 import {
   readThreadBackbone,
   type ThreadBackboneReason,
@@ -1983,6 +1984,21 @@ export const layer: Layer.Layer<
       ]
         .filter((part) => part !== "")
         .join("\n\n");
+      const promptLayers =
+        (!manualResume || unsentResumeMessage !== undefined) &&
+        !slashCommand &&
+        !isProviderCommand(providerMessage) &&
+        !compactionMessageIds().has(run.userMessageId)
+          ? yield* readPromptLayers({
+              fileSystem,
+              path,
+              homeDir: NodeOS.homedir(),
+              message: providerMessage,
+            })
+          : undefined;
+      const budgetedTurnContext = [turnContext, promptLayers?.text ?? ""]
+        .filter((part) => part !== "")
+        .join("\n\n");
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
@@ -2134,7 +2150,8 @@ export const layer: Layer.Layer<
             return handoffBudget({
               tokenCap,
               modelContextWindow,
-              userText: turnContext === "" ? userText : `${turnContext}\n\n${userText}`,
+              userText:
+                budgetedTurnContext === "" ? userText : `${budgetedTurnContext}\n\n${userText}`,
               attachments: promptAttachments,
               providerThread: budgetProviderThread,
               nativeContextEstimate:
@@ -3276,9 +3293,18 @@ export const layer: Layer.Layer<
             backbone !== undefined &&
             baseContext.length + backbone.text.length + userText.length <
               PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 1_000;
-          const context = [baseContext, backboneFits ? backbone.text : ""]
+          const contextWithoutLayers = [baseContext, backboneFits ? backbone.text : ""]
             .filter((part) => part !== "")
             .join("\n\n");
+          const contextWithLayers = [contextWithoutLayers, promptLayers?.text ?? ""]
+            .filter((part) => part !== "")
+            .join("\n\n");
+          const promptLayersFit =
+            !compact &&
+            !slashCommand &&
+            withInlineContext(contextWithLayers, userText).length <=
+              PROVIDER_SEND_TURN_MAX_INPUT_CHARS;
+          const context = promptLayersFit ? contextWithLayers : contextWithoutLayers;
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
           const startInput = noteContinuation ? promptedInput : turnInput;
           const { resume: _resume, ...contextInput } = startInput;
@@ -3340,6 +3366,28 @@ export const layer: Layer.Layer<
                 : Effect.void,
             ),
           );
+          if (promptLayers !== undefined) {
+            const attached = promptLayersFit && promptLayers.text !== "";
+            yield* Effect.logInfo(attached ? "Prompt layers attached" : "Prompt layers skipped", {
+              threadId: projection.thread.id,
+              runId: run.id,
+              driver: session.driver,
+              requestedTags: promptLayers.requestedTags,
+              attachedTags: attached ? promptLayers.attachedTags : [],
+              manifestVersion: promptLayers.manifestVersion,
+              manifestSha256: promptLayers.manifestSha256,
+              referenceTag: attached ? promptLayers.referenceTag : null,
+              coreChars: attached ? promptLayers.coreChars : 0,
+              chars: attached ? promptLayers.chars : 0,
+              skipped: promptLayers.skipped,
+              reason:
+                !promptLayersFit && promptLayers.text !== ""
+                  ? compact || slashCommand
+                    ? "provider_command"
+                    : "provider_input_limit"
+                  : undefined,
+            });
+          }
           if (backbone !== undefined) {
             if (backboneFits) pendingBackbones.delete(projection.thread.id);
             else pendingBackbones.set(projection.thread.id, backbone.reason);
@@ -3521,9 +3569,10 @@ export const layer: Layer.Layer<
               }),
         ),
       );
-      const deliverySession = carriesPendingContext
-        ? makeDeliverySession(session, startWithHandoffs)
-        : session;
+      const deliverySession =
+        carriesPendingContext || promptLayers !== undefined
+          ? makeDeliverySession(session, startWithHandoffs)
+          : session;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
