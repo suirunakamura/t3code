@@ -1,3 +1,6 @@
+import * as NodeOS from "node:os";
+import * as Config from "effect/Config";
+import * as Schema from "effect/Schema";
 import {
   isDeliveredProviderTurn,
   type OrchestrationV2ProviderThread,
@@ -21,6 +24,10 @@ export type ThreadBackboneReason =
   | "session_resumed"
   | "provider_switched"
   | "session_replaced"
+  | "auto_compaction"
+  | "background_compaction"
+  | "empty_compaction"
+  | "handoff_compaction"
   | "compaction";
 
 /** Why the coming turn may have lost the thread's subject; undefined when it has not. */
@@ -101,3 +108,55 @@ export const readThreadBackbone = Effect.fn("threadBackbone.read")(function* (in
     "</thread_backbone>",
   ].join("\n");
 });
+
+const encodeAudit = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
+export const auditBackbone = Effect.fn("threadBackbone.audit")(function* (input: {
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly path: Path.Path;
+  readonly threadId: ThreadId;
+  readonly runId: string;
+  readonly reason: ThreadBackboneReason;
+  readonly chars: number;
+  readonly skippedReason: string | null;
+}) {
+  const { fileSystem, path, threadId, runId, reason, chars, skippedReason } = input;
+  const log =
+    (yield* Config.String("T3_BACKBONE_INJECT_LOG").pipe(Config.withDefault(""))) ||
+    path.join(NodeOS.homedir(), ".local", "state", "t3", "backbone_inject.jsonl");
+  const line = yield* encodeAudit({
+    ts: DateTime.formatIso(yield* DateTime.now),
+    threadId,
+    runId,
+    reason,
+    attached: skippedReason === null,
+    chars,
+    skippedReason,
+  });
+  yield* fileSystem.makeDirectory(path.dirname(log), { recursive: true });
+  yield* fileSystem.writeFileString(log, line + "\n", { flag: "a" });
+}, Effect.ignoreCause());
+
+// Native auto-compaction can resume without another call to the turn-start service.
+export const restoreActiveBackbone = Effect.fn("threadBackbone.restoreActive")(function* <E>(
+  input: {
+    readonly fileSystem: FileSystem.FileSystem;
+    readonly path: Path.Path;
+    readonly threadId: ThreadId;
+    readonly runId: string;
+  },
+  deliver: (text: string) => Effect.Effect<unknown, E>,
+) {
+  const text = yield* readThreadBackbone({ ...input, homeDir: NodeOS.homedir() });
+  const skippedReason = !text
+    ? "missing_empty_or_unreadable"
+    : (yield* Effect.result(deliver(text)))._tag === "Failure"
+      ? "provider_rejected"
+      : null;
+  yield* auditBackbone({
+    ...input,
+    reason: "auto_compaction",
+    chars: skippedReason === null ? text.length : 0,
+    skippedReason,
+  });
+}, Effect.ignoreCause());

@@ -1,3 +1,4 @@
+import { restoreActiveBackbone } from "../threadBackbone.ts";
 import * as CodexSampleUsage from "../../usage/CodexSampleUsage.ts";
 import {
   recordCodexSteers,
@@ -51,6 +52,7 @@ import {
   type AgentFeedbackMode,
   codexMcpToolApprovalKey,
   CodexSettings,
+  isCompactionCommandMessage,
   isOrchestrationV2WorkActive,
   type OrchestrationV2GoalCommand,
   mcpServerVariableRecord,
@@ -1506,6 +1508,7 @@ function failureResetAt(
 }
 
 interface ActiveCodexTurnContext extends CodexSteerState {
+  restoredCompactionId?: string;
   promptPending?: boolean;
   modelOutputSinceLateInterrupt?: true;
   hookStopReason?: string;
@@ -2333,6 +2336,7 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     clientFactory,
     digest,
     fileSystem,
+    path: yield* Path.Path,
     idAllocator,
     serverConfig,
     sampleUsage: yield* CodexSampleUsage.CodexSampleUsage,
@@ -2360,6 +2364,7 @@ export interface CodexAdapterOptions {
   ) => Effect.Effect<ServerProviderCompatibilityAdvisory | undefined>;
   readonly digest: Digest.Digest["Service"];
   readonly fileSystem: FileSystem.FileSystem;
+  readonly path?: Path.Path;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   readonly serverConfig: ServerConfig["Service"];
   /** Omitting this leaves late completions projection-only. */
@@ -2392,6 +2397,8 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
   const readMcpSession = (threadId: ThreadId | null) =>
     threadId === null ? Effect.undefined : mcpSessions.read(threadId);
   const { clientFactory, digest, fileSystem, idAllocator, serverConfig } = adapterOptions;
+  const backbonePath =
+    adapterOptions.path ?? (yield* Effect.provide(Effect.service(Path.Path), Path.layer));
   const continuationRequests = adapterOptions.continuationRequests;
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: adapterOptions.instanceId,
@@ -6685,6 +6692,30 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             }
 
             if (payload.item.type === "contextCompaction") {
+              // Bind the steer to this turn. A late completion must never start a new turn.
+              if (
+                !settled &&
+                context.subagent === null &&
+                context.projectionRunId !== null &&
+                context.restoredCompactionId !== payload.item.id &&
+                !isCompactionCommandMessage({ role: "user", ...context.input.message })
+              ) {
+                context.restoredCompactionId = payload.item.id;
+                yield* restoreActiveBackbone(
+                  {
+                    fileSystem,
+                    path: backbonePath,
+                    threadId: context.projectionThreadId,
+                    runId: context.projectionRunId,
+                  },
+                  (text) =>
+                    client.request("turn/steer", {
+                      expectedTurnId: payload.turnId,
+                      threadId: payload.threadId,
+                      input: [{ type: "text", text }],
+                    }),
+                ).pipe(Effect.forkIn(scope, { startImmediately: true }));
+              }
               yield* emitCompactionItem(
                 context,
                 payload.item.id,
