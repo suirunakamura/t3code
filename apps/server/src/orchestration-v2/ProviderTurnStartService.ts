@@ -2004,7 +2004,16 @@ export const layer: Layer.Layer<
               homeDir: NodeOS.homedir(),
               message: providerMessage,
               carriedSteers,
-            })
+            }).pipe(
+              Effect.catchCauseIf(
+                (cause) => !Cause.hasInterruptsOnly(cause),
+                () =>
+                  Effect.logWarning("Prompt layers skipped", {
+                    threadId: message.threadId,
+                    reason: "prompt_layer_read_failed",
+                  }).pipe(Effect.as(undefined)),
+              ),
+            )
           : undefined;
       const budgetedUserText = turnContext === "" ? userText : `${turnContext}\n\n${userText}`;
       const tokenCap = yield* handoffTokenCapConfig.pipe(
@@ -3258,6 +3267,7 @@ export const layer: Layer.Layer<
           driver: session.driver,
           attached,
           requestedTags: promptLayers.requestedTags,
+          stalePastedTags: promptLayers.stalePastedTags,
           attachedTags: attached ? promptLayers.attachedTags : [],
           layers: attached ? promptLayers.layers : [],
           manifestVersion: promptLayers.manifestVersion,
