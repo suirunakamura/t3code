@@ -48,12 +48,15 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
               !item.textOmitted &&
               !isSlashCommandMessage({ role: "user", text: item.text }) &&
               (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer")
-                ? [withMessageReferences(item, input.session, false)]
+                ? [item]
                 : [],
             )
             .toSorted((a, b) => a.ordinal - b.ordinal)
         : [];
-    const promptMessages = [...carriedSteers, providerMessage];
+    const promptMessages = [
+      ...carriedSteers.map((item) => withMessageReferences(item, input.session, false)),
+      providerMessage,
+    ];
     const promptText = promptMessages
       .map((part, index) => {
         const text = withMessageSenderNote(
@@ -72,6 +75,7 @@ export const restartSteerPrompt = Effect.fn("ProviderTurnStartService.restartSte
     return {
       promptText,
       promptAttachments,
+      carriedSteers,
       carriedSteerMessageIds: carriedSteers.map((steer) => steer.messageId),
     };
   },

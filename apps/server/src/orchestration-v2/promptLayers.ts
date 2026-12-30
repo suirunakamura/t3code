@@ -1,4 +1,7 @@
-import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts";
+import type {
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
 import { parseMarkdownWithMath } from "@t3tools/shared/markdownMath";
 import * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
@@ -6,7 +9,7 @@ import type * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Digests the bytes already read by FileSystem.
-import { createHash } from "node:crypto";
+import * as NodeCrypto from "node:crypto";
 
 const MAX_CORE_CHARS = 4_000;
 const MAX_COMBINED_CORE_CHARS = 12_000;
@@ -69,7 +72,7 @@ function explicitPromptTags(text: string): ReadonlyArray<string> {
   return [...tags];
 }
 
-const sha256 = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
+const sha256 = (data: Uint8Array) => NodeCrypto.createHash("sha256").update(data).digest("hex");
 const charCount = (text: string) => [...text].length;
 
 const readRegularFile = Effect.fn("promptLayers.readRegularFile")(function* (
@@ -90,24 +93,28 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
   readonly path: Path.Path;
   readonly homeDir: string;
   readonly message: OrchestrationV2ConversationMessage;
+  readonly carriedSteers: ReadonlyArray<Extract<OrchestrationV2TurnItem, { type: "user_message" }>>;
 }) {
   const { fileSystem, path, message } = input;
-  if (
-    message.role !== "user" ||
-    message.createdBy !== "user" ||
-    (message.creationSource !== "web" && message.creationSource !== "mobile") ||
-    message.senderThreadId !== undefined ||
-    message.linkedSender !== undefined ||
-    message.context?.guest !== undefined ||
-    message.context?.records.some((record) => record.kind === "response") ||
-    message.notification !== undefined ||
-    message.scheduledTaskId !== undefined ||
-    message.workflowScript === true
-  ) {
-    return undefined;
-  }
+  const sources = [message, ...input.carriedSteers].filter(
+    (source) =>
+      (!("role" in source) || source.role === "user") &&
+      source.createdBy === "user" &&
+      (source.creationSource === "web" || source.creationSource === "mobile") &&
+      source.senderThreadId === undefined &&
+      source.linkedSender === undefined &&
+      source.context?.guest === undefined &&
+      !source.context?.records.some((record) => record.kind === "response") &&
+      !("notification" in source && source.notification !== undefined) &&
+      source.scheduledTaskId === undefined &&
+      source.workflowScript !== true,
+  );
+  if (sources.length === 0) return undefined;
 
-  const requested = yield* Effect.try(() => explicitPromptTags(message.text)).pipe(
+  const requested = yield* Effect.try({
+    try: () => [...new Set(sources.flatMap((source) => explicitPromptTags(source.text)))],
+    catch: () => "markdown_parse_failed" as const,
+  }).pipe(
     Effect.catch(() =>
       Effect.logWarning("Prompt layers skipped", {
         threadId: message.threadId,
@@ -120,6 +127,7 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
   const skipped: Array<{ tag: string; layer: "core" | "reference"; reason: string }> = [];
   const result = {
     requestedTags: requested.map((id) => `#${id}`),
+    layers: [] as Array<{ id: string; layer: "core" | "reference"; sha256: string; chars: number }>,
     attachedTags: [] as Array<string>,
     manifestVersion: null as string | null,
     manifestSha256: null as string | null,
@@ -131,7 +139,10 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
   };
   const alreadyPresent = new Set(
     Array.from(
-      message.text.matchAll(/<!--\s*PROMPT_LAYER:\s*core\s*\|\s*id=([^\s|>]+?)\s*(?=\||-->)/g),
+      sources
+        .map((source) => source.text)
+        .join("\n\n")
+        .matchAll(/<!--\s*PROMPT_LAYER:\s*core\s*\|\s*id=([^\s|>]+?)\s*(?=\||-->)/g),
       (match) => match[1],
     ),
   );
@@ -164,10 +175,10 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
   const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   const manifestHash = sha256(manifestBytes);
   result.manifestSha256 = manifestHash;
-  const manifest = yield* Effect.try(() => utf8.decode(manifestBytes)).pipe(
-    Effect.flatMap(decodeManifest),
-    Effect.option,
-  );
+  const manifest = yield* Effect.try({
+    try: () => utf8.decode(manifestBytes),
+    catch: () => "invalid_utf8" as const,
+  }).pipe(Effect.flatMap(decodeManifest), Effect.option);
   if (manifest._tag === "None") return skipCores("manifest_invalid");
   result.manifestVersion = manifest.value.package_version;
 
@@ -190,7 +201,10 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
     const bytes = read.success;
     if (bytes === undefined) return { reason: "size_limit_or_file_type" } as const;
     if (sha256(bytes) !== entry.sha256) return { reason: "hash_mismatch" } as const;
-    const decoded = yield* Effect.try(() => utf8.decode(bytes)).pipe(Effect.option);
+    const decoded = yield* Effect.try({
+      try: () => utf8.decode(bytes),
+      catch: () => "invalid_utf8" as const,
+    }).pipe(Effect.option);
     if (decoded._tag === "None") return { reason: "invalid_utf8" } as const;
     const chars = charCount(decoded.value);
     if (chars === 0) return { reason: "empty" } as const;
@@ -224,6 +238,7 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
       continue;
     }
     parts.push(core.text);
+    result.layers.push({ id, layer: "core", sha256: entry.sha256, chars: core.chars });
     result.attachedTags.push(tag);
     result.coreChars = nextChars;
     const referencePath = entry.required_ref ?? entry.closure_ref;
@@ -247,6 +262,12 @@ export const readPromptLayers = Effect.fn("promptLayers.read")(function* (input:
       continue;
     }
     parts.push(loaded.text);
+    result.layers.push({
+      id: entry.id,
+      layer: "reference",
+      sha256: reference.sha256,
+      chars: loaded.chars,
+    });
     result.referenceTag = tag;
     result.chars += SEPARATOR.length + loaded.chars;
   }
