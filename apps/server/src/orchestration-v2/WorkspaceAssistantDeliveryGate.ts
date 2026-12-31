@@ -37,6 +37,7 @@ export type GateResult =
     };
 
 export interface WorkspaceAssistantDeliveryGateOptions {
+  readonly messageId?: string | null;
   readonly providerTurnId?: string | null;
   readonly userPrompt?: string | null;
   readonly materialClaimReceipts?: Readonly<Record<string, unknown>> | null;
@@ -322,12 +323,14 @@ export function applyWorkspaceAssistantDeliveryGate(
   }
   const script = resolveGateScript();
   if (script === null) return Promise.resolve({ kind: "unchanged" });
+  const messageId = presentOption(options?.messageId);
   const providerTurnId = presentOption(options?.providerTurnId);
   const userPrompt = presentOption(options?.userPrompt);
   const materialClaimReceipts = resolveMaterialClaimReceipts(item, options);
   const payload = JSON.stringify({
     threadId: item.threadId,
     runId: item.runId ?? undefined,
+    ...(messageId === undefined ? {} : { messageId }),
     ...(providerTurnId === undefined ? {} : { providerTurnId }),
     ...(userPrompt === undefined ? {} : { userPrompt }),
     ...(materialClaimReceipts === undefined ? {} : { materialClaimReceipts }),
@@ -411,6 +414,7 @@ export function createAssistantDeliveryCache(): AssistantDeliveryCache {
         status: "completed",
       },
       {
+        messageId: input.messageId,
         providerTurnId: input.providerTurnId,
         ...(userPrompt === undefined ? {} : { userPrompt }),
         ...(input.materialClaimReceipts === undefined
