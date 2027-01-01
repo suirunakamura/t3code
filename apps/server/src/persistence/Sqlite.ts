@@ -81,6 +81,15 @@ const damagedDatabaseError = (dbPath: string, cause: SqlError.SqlError) =>
     }),
   });
 
+const initializeWal = Effect.fn("SqlitePersistence.initializeWal")(function* (sql: SqlClient.SqlClient) {
+  // Existing databases need doctor's offline VACUUM to add pointer maps for this mode.
+  const tables = yield* sql<{
+    readonly count: number;
+  }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
+  if (tables[0]?.count === 0) yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
+  yield* sql`PRAGMA journal_mode = WAL;`;
+});
+
 // CLI commands open the server's database from another process; migrating behind its owner changes the schema it runs on.
 const runMigrationsAsOwner = Effect.fn("SqlitePersistence.runMigrationsAsOwner")(function* () {
   const { serverRuntimeStatePath } = yield* ServerConfig.ServerConfig;
@@ -90,10 +99,15 @@ const runMigrationsAsOwner = Effect.fn("SqlitePersistence.runMigrationsAsOwner")
         Effect.fail(new ServerOwnsDatabaseError({ stateDir })),
     }),
   );
+  const sql = yield* SqlClient.SqlClient;
+  yield* initializeWal(sql);
   yield* runMigrations();
 }, Effect.scoped);
 
-const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
+const makeLayerSetup = <E, R>(
+  migrate: Effect.Effect<unknown, E, R>,
+  mode: "server" | "cli",
+) =>
   Layer.effectDiscard(
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
@@ -105,15 +119,21 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
       yield* sql`PRAGMA busy_timeout = 15000;`;
       const { latest } = yield* checkMigrations();
       yield* sql`PRAGMA foreign_keys = ON;`;
-      // Existing databases need doctor's offline VACUUM to add pointer maps for this mode.
-      const tables = yield* sql<{
-        readonly count: number;
-      }>`SELECT COUNT(*) AS count FROM sqlite_schema WHERE type = 'table'`;
-      if (tables[0]?.count === 0) yield* sql`PRAGMA auto_vacuum = INCREMENTAL;`;
-      yield* sql`PRAGMA journal_mode = WAL;`;
       // FULL fsyncs every event commit; NORMAL syncs only at WAL checkpoints.
       // App crashes lose nothing; OS crashes or power loss can roll back post-checkpoint commits without corruption.
       yield* sql`PRAGMA synchronous = NORMAL;`;
+      if (mode === "cli") {
+        if (latest < BUILD_MIGRATION_HEAD) {
+          yield* sql`PRAGMA temp_store = FILE;`;
+          yield* migrate;
+        } else {
+          // Leave checkpointing to the server instead of blocking a short-lived CLI on a large WAL.
+          yield* sql`PRAGMA wal_autocheckpoint = 0;`;
+        }
+        yield* sql`PRAGMA temp_store = MEMORY;`;
+        return;
+      }
+      yield* initializeWal(sql);
       // Retain drive-cache flushing at checkpoints on macOS despite its latency cost.
       yield* sql`PRAGMA checkpoint_fullfsync = ON;`;
       // PASSIVE checkpoints retain peak WAL size until the last connection closes.
@@ -136,9 +156,12 @@ const makeLayerSetup = <E, R>(migrate: Effect.Effect<unknown, E, R>) =>
     }).pipe(Effect.withSpan("Sqlite.setup")),
   );
 
-const layerSetup = makeLayerSetup(runMigrations());
+const layerSetup = makeLayerSetup(runMigrations(), "server");
 
-const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<never, E, R>) =>
+const makeLayerFromPath = <E, R>(
+  makeSetup: (mode: "server" | "cli") => Layer.Layer<never, E, R>,
+  mode: "server" | "cli",
+) =>
   Effect.fn("makeSqlitePersistenceLive")(function* (dbPath: string) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -168,16 +191,20 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
       );
     }
     return Layer.provideMerge(
-      makeSetup(dbPath),
+      makeSetup(mode),
       sqliteClientLayer({
         filename: dbPath,
-        readerWorker: true,
-        readerTuning: {
-          ...sqliteTuning(),
-          cacheSizeKb: sqliteSize("T3_SQLITE_READER_CACHE_SIZE_KB", 65536, 2147483647),
-        },
-        // A slow disk then delays writes instead of freezing every client.
-        writerWorker: true,
+        ...(mode === "server"
+          ? {
+              readerWorker: true,
+              readerTuning: {
+                ...sqliteTuning(),
+                cacheSizeKb: sqliteSize("T3_SQLITE_READER_CACHE_SIZE_KB", 65536, 2147483647),
+              },
+              // A slow disk then delays writes instead of freezing every client.
+              writerWorker: true,
+            }
+          : {}),
         spanAttributes: {
           "db.name": path.basename(dbPath),
           "service.name": "t3code-server",
@@ -190,7 +217,7 @@ const makeLayerFromPath = <E, R>(makeSetup: (dbPath: string) => Layer.Layer<neve
     );
   }, Layer.unwrap);
 
-export const layerFromPath = makeLayerFromPath(() => layerSetup);
+export const layerFromPath = makeLayerFromPath(() => layerSetup, "server");
 
 export const layerMemory = Layer.provideMerge(
   layerSetup,
@@ -212,5 +239,5 @@ export const layerConfig = makeLayerConfig(layerFromPath);
 
 /** For CLI commands: pending migrations run only while no server owns the T3 home. */
 export const layerCliConfig = makeLayerConfig(
-  makeLayerFromPath(() => makeLayerSetup(runMigrationsAsOwner())),
+  makeLayerFromPath((mode) => makeLayerSetup(runMigrationsAsOwner(), mode), "cli"),
 );
