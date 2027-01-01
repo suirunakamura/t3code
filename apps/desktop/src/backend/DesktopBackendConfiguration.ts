@@ -522,7 +522,7 @@ const resolveSqliteArchivePath = Effect.fn("desktop.backendConfiguration.resolve
     const fileSystem = yield* FileSystem.FileSystem;
     const configured = (yield* HostProcess.Environment).T3_SQLITE_ARCHIVE_PATH;
     if (configured?.trim()) return configured;
-    const dir = environment.path.join(environment.stateDir, "backups");
+    const dir = environment.path.resolve(environment.stateDir, "backups");
     const names = yield* fileSystem.readDirectory(dir).pipe(Effect.orElseSucceed(() => []));
     const archives = names.filter((name) => /^archive\.\d{8}-\d{6}\.sqlite$/.test(name));
     for (const name of archives.sort().reverse()) {
