@@ -515,6 +515,25 @@ const buildObservabilityFragment = (observabilitySettings: BackendObservabilityS
   }),
 });
 
+// Newest uncompressed planned-maintenance archive, so the server can read moved-out thread history.
+const resolveSqliteArchivePath = Effect.fn("desktop.backendConfiguration.resolveSqliteArchive")(
+  function* () {
+    const environment = yield* DesktopEnvironment.DesktopEnvironment;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const configured = (yield* HostProcess.Environment).T3_SQLITE_ARCHIVE_PATH;
+    if (configured?.trim()) return configured;
+    const dir = environment.path.join(environment.stateDir, "backups");
+    const names = yield* fileSystem.readDirectory(dir).pipe(Effect.orElseSucceed(() => []));
+    const archives = names.filter((name) => /^archive\.\d{8}-\d{6}\.sqlite$/.test(name));
+    for (const name of archives.sort().reverse()) {
+      const file = environment.path.join(dir, name);
+      const info = yield* fileSystem.stat(file).pipe(Effect.option);
+      if (Option.isSome(info) && info.value.type === "File" && info.value.size > 0) return file;
+    }
+    return undefined;
+  },
+);
+
 const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolvePrimary")(
   function* (
     input: SharedBootstrapInput & {
@@ -526,11 +545,14 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
   ): Effect.fn.Return<
     DesktopBackendManager.DesktopBackendStartConfig,
     never,
-    DesktopEnvironment.DesktopEnvironment | DesktopServerExposure.DesktopServerExposure
+    | DesktopEnvironment.DesktopEnvironment
+    | DesktopServerExposure.DesktopServerExposure
+    | FileSystem.FileSystem
   > {
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     const serverExposure = yield* DesktopServerExposure.DesktopServerExposure;
     const backendExposure = yield* serverExposure.backendConfig;
+    const sqliteArchivePath = yield* resolveSqliteArchivePath();
 
     const bootstrap = {
       mode: "desktop" as const,
@@ -572,6 +594,7 @@ const resolvePrimaryStartConfig = Effect.fn("desktop.backendConfiguration.resolv
         T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING: "1",
         T3CODE_CLI_PATH: Option.getOrUndefined(input.cliPath),
         [DESKTOP_HOST_SCOPE_ENV]: input.hostScope,
+        ...(sqliteArchivePath ? { T3_SQLITE_ARCHIVE_PATH: sqliteArchivePath } : {}),
       },
       extendEnv: true,
       bootstrap,
@@ -894,6 +917,7 @@ export const make = Effect.gen(function* () {
     }).pipe(
       Effect.provideService(DesktopEnvironment.DesktopEnvironment, environment),
       Effect.provideService(DesktopServerExposure.DesktopServerExposure, serverExposure),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
     );
   });
 
